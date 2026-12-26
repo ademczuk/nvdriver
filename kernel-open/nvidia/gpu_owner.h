@@ -5,6 +5,8 @@
 struct nv_rs_gpu_owner;
 /* Open/remove path tracing (bring-up diagnostics, issue #24). */
 int nv_rs_open_trace_enabled(void);
+/* Module parameter stock_surface_replies; also called by nvidia-modeset. */
+bool nv_rs_stock_surface_replies(void);
 void nv_rs_open_trace(const char *where);
 /* External GPU references pin module text; driver base refs do not. The final
  * put runs in active VFS/probe or exit-joined work context, which keeps current

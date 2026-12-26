@@ -1294,6 +1294,23 @@ impl GspRpcEngine {
             Ok(v) => v,
             Err(st) => return Err((st, self.indices.next_seq != initial_seq)),
         };
+        // A scope guard covers every reply, timeout and transport error.
+        #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+        let _reply_timer = {
+            unsafe extern "C" {
+                fn nv_rs_lt_rpc(enter: bool);
+            }
+            struct ReplyTimer;
+            impl Drop for ReplyTimer {
+                fn drop(&mut self) {
+                    // SAFETY: static hook in this module. No borrowed firmware data escapes.
+                    unsafe { nv_rs_lt_rpc(false) };
+                }
+            }
+            // SAFETY: matched by Drop even on short replies and transport errors.
+            unsafe { nv_rs_lt_rpc(true) };
+            ReplyTimer
+        };
         let cap = expected_rx_len.min(rx_out.len());
         let mut asm = ContinuationAssembler::new(function, start_seq, cap);
         let polls = self.max_poll_iters.max(1);

@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,8 +27,17 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
+static _Thread_local u64 clock_step;
+void fixture_clock_step(u64 ns);
+void fixture_clock_step(u64 ns) { clock_step = ns; }
+static _Thread_local u64 clock_override;
+void fixture_clock_set(u64 now);
+void fixture_clock_set(u64 now) { clock_override = now; }
+
 u64 nv_rs_clock_monotonic_ns(void)
 {
+    if (clock_override)
+        return clock_override += clock_step;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
@@ -95,7 +105,6 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
-void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
@@ -107,6 +116,18 @@ static u32 take_line(const uint8_t *line, u32 *line_len, uint8_t *out, u32 len)
         out[i] = line[i];
     *line_len = 0;
     return n;
+}
+/* The text of the last ga10x_gsp::error, without its numbers. */
+static char last_error_line[96];
+static u32 last_error_len;
+void nv_rs_ga10x_error(void *, const uint8_t *what, u64, u64, u64, u64)
+{
+    int n = snprintf(last_error_line, sizeof(last_error_line), "%s", what ? (const char *)what : "");
+    last_error_len = n < 0 ? 0 : (u32)n < sizeof(last_error_line) ? (u32)n : (u32)sizeof(last_error_line) - 1;
+}
+u32 nv_rs_test_last_error_line(uint8_t *out, u32 len)
+{
+    return take_line((const uint8_t *)last_error_line, &last_error_len, out, len);
 }
 /* The ga10x_adapter.c dev_err text without the device prefix. */
 static char last_text_line[512];
@@ -143,7 +164,8 @@ void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
-bool nv_rs_rmapi_lock_is_contended(void) { return false; }
+bool nv_rs_test_rmapi_contended(void);
+bool nv_rs_rmapi_lock_is_contended(void) { return nv_rs_test_rmapi_contended(); }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 
 struct nv_rs_fast_nonstall_entry {
@@ -382,6 +404,7 @@ u32 nv_rs_test_fast_nonstall_total_posts(void)
     return total;
 }
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
+bool nv_rs_stock_surface_replies(void) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
@@ -397,12 +420,12 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
     }
 
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
+u32 nv_rs_current_tgid(void) { return nv_rs_os_tgid(); }
+u64 nv_rs_current_start_time(void) { return 0; }
+u32 nv_rs_current_uid(void) { return 0; }
+int nv_rs_current_nice(void) { return 0; }
+bool nv_rs_current_has_desktop_cap(void) { return 0; }
+void nv_rs_current_comm(uint8_t *s, size_t n) { memset(s, 0, n); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
@@ -423,6 +446,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, con
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_irq_first_enable, void *, u32, bool, u64, void (*)(void *, u64 *))
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
@@ -431,16 +455,183 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
+// Kernel-side video memory (`fixture_vram(bytes)`, 0 = off): plain memory behind the BAR1 write-combined window. While
+// it is on, registers take every write and read as zero, so a flush and a TLB invalidate are done at once; with
+// `fixture_vram_tlb(false)` no invalidate ends. Off, and outside of it, the window is not expected to be used.
+static uint8_t *vram;
+static u64 vram_bytes;
+static bool vram_tlb_stuck;
+/* What the last store still needs: 2 = the framebuffer flush of a GB20x and a TLB invalidate after it, 1 = the
+ * invalidate, 0 = nothing. */
+static unsigned vram_owed;
+unsigned fixture_vram_owed(void) { return vram_owed; }
+void fixture_vram(u64 bytes)
+{
+    free(vram);
+    vram = bytes ? calloc(1, bytes) : NULL;
+    if (bytes && !vram)
+        abort();
+    vram_bytes = bytes;
+    vram_tlb_stuck = false;
+    vram_owed = 0;
+}
+void fixture_vram_tlb(bool works)
+{
+    vram_tlb_stuck = !works;
+}
+static uint8_t *vram_at(const char *name, void *pci, u64 offset, u64 bytes)
+{
+    if (pci || offset > vram_bytes || bytes > vram_bytes - offset) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+    return vram + offset;
+}
+static int vram_fill32(const char *name, void *pci, u64 offset, u32 value, u32 count)
+{
+    uint8_t *p = vram_at(name, pci, offset, (u64)count * 4);
+
+    vram_owed = 2;
+    for (u32 i = 0; i < count; i++)
+        memcpy(p + (u64)i * 4, &value, 4);
+    return 0;
+}
+static int vram_read64(const char *name, void *pci, u64 offset, u64 *value)
+{
+    memcpy(value, vram_at(name, pci, offset, 8), 8);
+    return 0;
+}
+static int vram_write64(const char *name, void *pci, u64 offset, u64 value)
+{
+    memcpy(vram_at(name, pci, offset, 8), &value, 8);
+    vram_owed = 2;
+    return 0;
+}
+static int vram_write_vram_ptes(const char *name, void *pci, u64 offset, u64 pa, u64 step, u64 flags, u32 count)
+{
+    uint8_t *p = vram_at(name, pci, offset, (u64)count * 8);
+
+    for (u32 i = 0; i < count; i++) {
+        u64 pte = ((pa + i * step) >> 4) | flags;
+
+        memcpy(p + (u64)i * 8, &pte, 8);
+    }
+    return 0;
+}
+/* A test registers its own BAR1 memory on the calling thread. While it is set it comes before `fixture_vram`. */
+static _Thread_local u64 *pt_base;
+static _Thread_local u64 pt_bytes;
+/* Per word: the number of fences before its last store, 0 = not stored to since the test cleared it. */
+static _Thread_local u32 *pt_epochs;
+static _Thread_local u32 pt_epoch = 1;
+/* Stores that no fence has followed yet. */
+static _Thread_local u32 pt_open;
+static _Thread_local bool pt_runs = true;
+static _Thread_local bool pt_large;
+static _Thread_local unsigned int pt_sync;
+/* Words stored since the last FB flush began, and whether the card answers a TLB invalidate. */
+static _Thread_local u64 pt_unflushed;
+static _Thread_local bool pt_tlb_stuck;
+static _Thread_local int pt_reads_before_error = -1;
+
+void fixture_pt_window(u64 *base, u64 bytes)
+{
+    pt_base = base;
+    pt_bytes = bytes;
+    pt_epochs = NULL;
+    pt_runs = true;
+    pt_large = false;
+    pt_sync = 0;
+    pt_unflushed = 0;
+    pt_tlb_stuck = false;
+    pt_reads_before_error = -1;
+}
+
+void fixture_pt_epochs(u32 *epochs) { pt_epochs = epochs; }
+u32 fixture_pt_fences(void) { return pt_epoch; }
+u32 fixture_pt_open(void) { return pt_open; }
+void fixture_pt_runs(bool on) { pt_runs = on; }
+void fixture_pt_large(bool on) { pt_large = on; }
+u32 fixture_pt_sync(void) { return pt_sync; }
+void fixture_pt_sync_again(bool tlb_stuck) { pt_sync = 0; pt_tlb_stuck = tlb_stuck; }
+void fixture_pt_resume(void) { pt_tlb_stuck = false; }
+void fixture_pt_fail_read(int reads) { pt_reads_before_error = reads; }
+
+static void pt_stored(const u64 *word, u64 words, bool fence)
+{
+    if (pt_epochs)
+        for (u64 i = 0; i < words; i++) pt_epochs[word - pt_base + i] = pt_epoch;
+    pt_open += words;
+    pt_unflushed += words;
+    if (fence) {
+        pt_epoch++;
+        pt_open = 0;
+    }
+}
+
+static u64 *pt_words(void *pci, u64 off, u64 len)
+{
+    if (!pt_base || pci != pt_base || (off & 7) || off > pt_bytes || len > pt_bytes - off)
+        abort();
+    return pt_base + off / 8;
+}
+
+void nv_rs_pci_context_wc_flush(void)
+{
+    if (pt_base)
+        pt_stored(pt_base, 0, true);
+}
+
+int nv_rs_pci_bar1_wc_fill32(void *pci, u64 off, u32 value, u32 count)
+{
+    if (!pt_base)
+        return vram_fill32(__func__, pci, off, value, count);
+    u32 *dst = (u32 *)pt_words(pci, off, (u64)count * 4);
+    for (u32 i = 0; i < count; i++) dst[i] = value;
+    pt_stored((u64 *)dst, count / 2, true);
+    return 0;
+}
+
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 off, u64 *value)
+{
+    if (!pt_base)
+        return vram_read64(__func__, pci, off, value);
+    if (!pt_reads_before_error)
+        return -ENODEV;
+    if (pt_reads_before_error > 0)
+        pt_reads_before_error--;
+    *value = *pt_words(pci, off, 8);
+    return 0;
+}
+
+int nv_rs_pci_bar1_wc_write64(void *pci, u64 off, u64 value, bool last)
+{
+    if (!pt_base)
+        return vram_write64(__func__, pci, off, value);
+    u64 *dst = pt_words(pci, off, 8);
+    *dst = value;
+    pt_stored(dst, 1, last);
+    return 0;
+}
+
+int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 off, u64 pa, u64 step, u64 flags, u32 count)
+{
+    if (!pt_base)
+        return vram_write_vram_ptes(__func__, pci, off, pa, step, flags, count);
+    u64 *dst = pt_words(pci, off, (u64)count * 8);
+    for (u32 i = 0; i < count; i++) dst[i] = ((pa + i * step) >> 4) | flags;
+    pt_stored(dst, count, true);
+    return 0;
+}
+
+bool nv_rs_pci_pte_write_runs(void) { return pt_runs; }
+bool nv_rs_pci_pte_large_vram(void) { return pt_large; }
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 8u
@@ -466,6 +657,41 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (pt_large && pci && pci == pt_base) {
+        *value = 0;
+        /* A split: the small table, flush, the one word that clears the leaf, flush, invalidate; nothing else in between.
+         * Without an answer to the invalidate: restore the leaf, then retry synchronization.
+         * States 10 and 12 start recovery flushes with no further stores. After the second
+         * timeout the next walker completes states 13..18 before staging another table. */
+        if (offset == 0x10f800 && !pt_open
+            && ((pt_sync == 0 && pt_unflushed >= 512)
+                || ((pt_sync == 2 || (pt_sync == 8 && pt_tlb_stuck)) && pt_unflushed == 1)
+                || ((pt_sync == 10 || pt_sync == 12) && !pt_unflushed))) {
+            pt_unflushed = 0;
+            pt_sync++;
+        } else if (offset == 0x10f804
+                   && (pt_sync == 1 || pt_sync == 3 || pt_sync == 9 || pt_sync == 11 || pt_sync == 13))
+            pt_sync++;
+        else if (offset == 0xb830b0 && !pt_unflushed && (pt_sync == 4 || pt_sync == 14))
+            pt_sync++;
+        else if (offset == 0xb830b0 && !pt_unflushed
+                 && (pt_sync == 8 || pt_sync == 10 || pt_sync == 12) && pt_tlb_stuck)
+            *value = 0x80000000u;
+        else if (offset == 0xb830b0 && !pt_unflushed && pt_sync == 8)
+            pt_sync++;
+        else if (offset == 0xb830b0 && !pt_unflushed && pt_sync == 18)
+            pt_sync = 0;
+        else
+            abort();
+        return 0;
+    }
+    if (!pci && vram) {
+        if (offset == 0x10f800 && vram_owed == 2)
+            vram_owed = 1;
+        *value = offset == 0xb830b0 && vram_tlb_stuck ? 0x80000000u : 0;
+        return 0;
+    }
+    if (clock_step) { *value = 0; return 0; }
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -475,8 +701,22 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (pt_large && pci && pci == pt_base) {
+        if ((offset == 0xb830a0 && (pt_sync == 5 || pt_sync == 15) && value)
+            || (offset == 0xb830a4 && (pt_sync == 6 || pt_sync == 16) && !value)
+            || (offset == 0xb830b0 && (pt_sync == 7 || pt_sync == 17) && value == 0x80000001u)) {
+            pt_sync++;
+            return 0;
+        }
+        abort();
+    }
     if (pci)
         abort();
+    if (vram) {
+        if (offset == 0xb830b0 && vram_owed == 1)
+            vram_owed = 0;
+        return 0;
+    }
     if (gsp_regs_on) {
         *gsp_reg(offset) = value;
         return 0;
@@ -536,3 +776,56 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+static u32 test_os_pages_uc_calls;
+static u32 test_os_pages_wc_calls;
+static u32 test_os_pages_wb_calls;
+static bool test_os_pages_uc_ok = true;
+static bool test_os_pages_wc_ok = true;
+static bool test_os_pages_wb_ok = true;
+
+void nv_rs_test_os_pages_reset(bool uc_ok, bool wc_ok, bool wb_ok)
+{
+    test_os_pages_uc_calls = 0;
+    test_os_pages_wc_calls = 0;
+    test_os_pages_wb_calls = 0;
+    test_os_pages_uc_ok = uc_ok;
+    test_os_pages_wc_ok = wc_ok;
+    test_os_pages_wb_ok = wb_ok;
+}
+
+void nv_rs_test_os_pages_counts(u32 *uc, u32 *wc, u32 *wb)
+{
+    if (uc)
+        *uc = test_os_pages_uc_calls;
+    if (wc)
+        *wc = test_os_pages_wc_calls;
+    if (wb)
+        *wb = test_os_pages_wb_calls;
+}
+
+bool nv_rs_rmapi_os_pages_uc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_uc_calls++;
+    return test_os_pages_uc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wc_calls++;
+    return test_os_pages_wc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wb_calls++;
+    return test_os_pages_wb_ok;
+}
+UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_set_limits, u32, u32, u32, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_set_power_cap_mw, u32, u32)

@@ -122,6 +122,10 @@ ifeq ($(shell grep -q 'drm_edid_connector_add_modes' $(NV_RS_DRM_EDID_H) 2>/dev/
 ccflags-y += -DNV_RS_HAVE_DRM_EDID_READ_CUSTOM
 endif
 
+ifeq ($(shell grep -qs 'drm_kms_helper_connector_hotplug_event' $(srctree)/include/drm/drm_probe_helper.h && grep -qsw 'drm_kms_helper_connector_hotplug_event' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CONNECTOR_HOTPLUG_EVENT
+endif
+
 ifeq ($(shell test -f $(srctree)/include/linux/iosys-map.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_LINUX_IOSYS_MAP_H
 endif
@@ -183,4 +187,12 @@ endif
 # struct drm_display_info::has_audio was introduced in Linux 6.5
 ifeq ($(shell grep -Eq 'bool[[:space:]]+has_audio;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+endif
+
+# x86 PAT Write-Combining direct-map support (`set_pages_array_wc` + `pat_enabled`)
+# for the WC-only PAT sysmem page pool; requires both declarations and Module.symvers exports.
+ifeq ($(SRCARCH),x86)
+ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/set_memory.h && grep -qsw 'set_pages_array_wc' $(objtree)/Module.symvers && grep -qs 'bool pat_enabled' $(srctree)/arch/x86/include/asm/memtype.h && grep -qsw 'pat_enabled' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
+endif
 endif

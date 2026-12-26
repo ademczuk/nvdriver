@@ -422,11 +422,15 @@ impl<A: RmAlloc> Table<A> {
 /// registrations, non-stall action masks, or async SEMSURF/MemMapper waiters tracked in the C
 /// hardirq fast-post snapshot.
 pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
+    // Video memory cannot change registrations or waiters. Keep the snapshot
+    // usable even when the scrub wait releases the RM mutex.
+    if escape == crate::rmapi::escape::RM_ALLOC {
+        return crate::le::get::u32(top, 12) != Some(crate::rmapi::memory::CLASS_VIDEO);
+    }
     matches!(
         escape,
         crate::rmapi::escape::RM_ALLOC_OBJECT
             | crate::rmapi::escape::RM_FREE
-            | crate::rmapi::escape::RM_ALLOC
             | ESC_ALLOC_OS_EVENT
             | ESC_FREE_OS_EVENT
     ) || matches!(
@@ -494,6 +498,21 @@ mod tests {
         assert_eq!(release(0), Some((0, 0xe0)));
         assert_eq!(release(1), None);
         assert_eq!(table.events.count(), 1);
+    }
+
+    #[test]
+    fn only_video_alloc_preserves_fast_nonstall() {
+        let mut top = [0; 48];
+        put(&mut top, 12, 0x40);
+        for len in 0..=48 {
+            assert_eq!(fast_nonstall_may_mutate(0x2b, &top[..len]), len < 16);
+        }
+        assert!(fast_nonstall_may_mutate(0x28, &top));
+        assert!(fast_nonstall_may_mutate(0x29, &top));
+        for class in [0x41, 0x79, 0xda, 0xfe, 0x140] {
+            put(&mut top, 12, class);
+            assert!(fast_nonstall_may_mutate(0x2b, &top));
+        }
     }
 
     #[test]

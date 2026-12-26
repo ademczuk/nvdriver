@@ -113,6 +113,10 @@ pub enum PushBufError {
     InvalidCursorSize,
     /// Interlaced raster timing is not yet supported by the modeset encoder.
     UnsupportedInterlaced,
+    /// Blackwell C9+ Window channels accept only a video-memory surface target.
+    UnsupportedC9WindowAperture,
+    /// The physical address must leave bits 3:0 for the descriptor.
+    MisalignedC9WindowAddress,
 }
 
 /// Slice-backed, zero-allocation NvDisplay DMA pushbuffer writer.
@@ -407,14 +411,18 @@ pub const fn pack_point_i16(x: i16, y: i16) -> u32 {
     (((y as u16) as u32) << 16) | ((x as u16) as u32)
 }
 
-/// Packs a Blackwell C9+ 64-bit surface address `(hi, lo)` pair matching
-/// `EvoSetISOSurfaceAddressC9`:
+/// Packs an optional C9+ surface (e.g. notifier or cursor):
 /// - `addr == 0` -> `(0, 0)` (surface disabled)
 /// - `addr != 0` -> `((addr >> 32) as u32, ((addr as u32) & !0xf) | (bl ? 2 : 0) | (aperture & 0xc) | 1)`
 pub const fn pack_c9_surface_addr(addr: u64, block_linear: bool, aperture: u32) -> (u32, u32) {
     if addr == 0 {
         return (0, 0);
     }
+    pack_c9_enabled_addr(addr, block_linear, aperture)
+}
+
+/// ENABLE is explicit here. The first resolved VRAM allocation can start at zero.
+const fn pack_c9_enabled_addr(addr: u64, block_linear: bool, aperture: u32) -> (u32, u32) {
     let hi = (addr >> 32) as u32;
     let bl_bit = if block_linear {
         C9_ADDR_LO_BLOCKLINEAR
@@ -986,7 +994,7 @@ pub struct WindowFlip {
     /// Surface byte offset (shifted `>> 8` on `C3`–`C7`) or 64-bit physical/GPU
     /// base address (on Blackwell `C9`+).
     pub surface_addr: u64,
-    /// Blackwell C9+ memory aperture (`C9_ADDR_LO_APERTURE_*`).
+    /// Blackwell C9+ Window flips require a resolved, local VIDMEM allocation.
     pub aperture: u32,
     /// Sets bit 18 (`0x4_0000`, `CLAMP_BEFORE_BLEND_ENABLE`) in `WIN_SET_PARAMS` when true.
     pub clamp_limited_range: bool,
@@ -1064,7 +1072,8 @@ impl WindowEncoder {
 
     /// Encodes plane 0 ISO surface address:
     /// - Volta–Ada (`C3`–`C7`): `WIN_SET_CTX_DMA_ISO_0` (`0x0240`) + `WIN_SET_OFFSET_ISO_0` (`0x0260`, `addr >> 8`)
-    /// - Blackwell (`C9`+): `WIN_SET_SURFACE_ADDR_HI_ISO_0` (`0x0658`) + `WIN_SET_SURFACE_ADDR_LO_ISO_0` (`0x0670`)
+    /// - Blackwell (`C9`+): `WIN_SET_SURFACE_ADDR_HI_ISO_0` (`0x0658`) + `WIN_SET_SURFACE_ADDR_LO_ISO_0` (`0x0670`),
+    ///   with `TARGET_PHYSICAL_NVM`; C9+ rejects PCI/PCI_COHERENT Window surfaces.
     pub fn set_iso_surface_addr_0(
         pb: &mut PushBuf<'_>,
         family: ArchFamily,
@@ -1074,13 +1083,24 @@ impl WindowEncoder {
         aperture: u32,
     ) -> Result<(), PushBufError> {
         if is_blackwell_disp(family) {
-            let (hi, lo) = pack_c9_surface_addr(addr, block_linear, aperture);
+            Self::validate_c9_window_addr(addr, aperture)?;
+            let (hi, lo) = pack_c9_enabled_addr(addr, block_linear, aperture);
             pb.push_one(WIN_SET_SURFACE_ADDR_HI_ISO_0, hi)?;
             pb.push_one(WIN_SET_SURFACE_ADDR_LO_ISO_0, lo)
         } else {
             pb.push_one(WIN_SET_CTX_DMA_ISO_0, ctx_dma)?;
             pb.push_one(WIN_SET_OFFSET_ISO_0, (addr >> 8) as u32)
         }
+    }
+
+    fn validate_c9_window_addr(addr: u64, aperture: u32) -> Result<(), PushBufError> {
+        if aperture != C9_ADDR_LO_APERTURE_VIDMEM {
+            return Err(PushBufError::UnsupportedC9WindowAperture);
+        }
+        if addr & 0xf != 0 {
+            return Err(PushBufError::MisalignedC9WindowAddress);
+        }
+        Ok(())
     }
 
     /// Encodes `WIN_UPDATE` (`0x0200`).
@@ -1104,6 +1124,10 @@ pub fn encode_window_flip(
     let hw_format = drm_fourcc_to_nvdisp_format(flip.drm_fourcc, is_c5_plus(family))
         .ok_or(PushBufError::UnsupportedFormat)?;
 
+    // Reject before leaving a partial flip in the caller's pushbuffer.
+    if is_blackwell_disp(family) {
+        WindowEncoder::validate_c9_window_addr(flip.surface_addr, flip.aperture)?;
+    }
     WindowEncoder::set_control(pb, flip.control)?;
     WindowEncoder::set_size(pb, flip.width, flip.height)?;
     WindowEncoder::set_cropped_size_in(pb, flip.cropped_w, flip.cropped_h)?;
@@ -1538,6 +1562,50 @@ mod tests {
                 0x1,
             ]
         );
+
+        // Blackwell Window scanout is VRAM-only: system-memory apertures are valid
+        // for the Core notifier, but must never reach SET_SURFACE_ADDRESS_LO_ISO.
+        let mut sysmem_flip = bw_flip;
+        sysmem_flip.aperture = C9_ADDR_LO_APERTURE_SYSMEM_COH;
+        let mut sysmem_buf = [0u32; 32];
+        let mut sysmem_pb = PushBuf::new(&mut sysmem_buf);
+        assert_eq!(
+            encode_window_flip(&mut sysmem_pb, ArchFamily::Blackwell2, &sysmem_flip),
+            Err(PushBufError::UnsupportedC9WindowAperture)
+        );
+        assert!(sysmem_pb.written().is_empty());
+
+        let mut bad_addr = bw_flip;
+        bad_addr.surface_addr = 1;
+        assert_eq!(
+            encode_window_flip(&mut sysmem_pb, ArchFamily::Blackwell2, &bad_addr),
+            Err(PushBufError::MisalignedC9WindowAddress)
+        );
+        assert!(sysmem_pb.written().is_empty());
+
+        for (block_linear, expected_lo) in [(false, 0x5), (true, 0x7)] {
+            let mut buf = [0u32; 4];
+            let mut pb = PushBuf::new(&mut buf);
+            WindowEncoder::set_iso_surface_addr_0(
+                &mut pb,
+                ArchFamily::Blackwell2,
+                0,
+                0,
+                block_linear,
+                C9_ADDR_LO_APERTURE_VIDMEM,
+            )
+            .unwrap();
+            assert_eq!(
+                pb.written(),
+                &[
+                    inc_method_hdr(WIN_SET_SURFACE_ADDR_HI_ISO_0, 1),
+                    0,
+                    inc_method_hdr(WIN_SET_SURFACE_ADDR_LO_ISO_0, 1),
+                    expected_lo,
+                ]
+            );
+        }
+        assert_eq!(pack_c9_surface_addr(0, false, C9_ADDR_LO_APERTURE_VIDMEM), (0, 0));
 
         // Unsupported format returns Err(UnsupportedFormat)
         let mut bad_flip = base_flip;

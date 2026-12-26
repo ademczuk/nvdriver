@@ -23,7 +23,7 @@ struct nv_rs_drm_device { void *kms_dev; };
 struct drm_connector { struct nv_rs_drm_device *dev; int blob; };
 struct nv_rs_drm_connector {
     struct drm_connector base;
-    struct { u32 dpy_id; } info;
+    struct { u32 dpy_id, type; } info;
     bool edid_has_audio;
 };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
@@ -41,8 +41,9 @@ static bool audio_edid = true;
 static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
-static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
+static int get_edid(void *dev, u32 id, u32 type, u8 *buf, u32 capacity, u32 *len)
 {
+    assert(type == 1);
     *len = length;
     buf[0] = marker;
     buf[EDID_EXTENSION_COUNT] = 1;
@@ -50,7 +51,17 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
     buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
     return read_error;
 }
-static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
+static struct {
+    int (*get_edid)(void *, u32, u32, u8 *, u32, u32 *);
+    bool probe_modes;
+} nv_kms = { .get_edid = get_edid };
+#define NV_RS_KMS_CONN_DP 1
+static int snapshots;
+static void nv_rs_save_rates(struct nv_rs_drm_connector *c)
+{
+    assert(c->base.blob == marker && !preferred_fallback);
+    snapshots++;
+}
 
 struct edid { u8 bytes[EDID_BLOCK_BYTES]; };
 static bool drm_detect_monitor_audio(const struct edid *edid)
@@ -92,10 +103,15 @@ static void check(struct drm_connector *c, int modes, int blob, int fallback, bo
 int main(void)
 {
     struct nv_rs_drm_device dev = { .kms_dev = (void *)1 };
-    struct nv_rs_drm_connector out = { .base.dev = &dev };
+    struct nv_rs_drm_connector out = { .base.dev = &dev, .info.type = 1 };
     struct drm_connector *c = &out.base;
 
     check(c, 3, 42, 0, true);
+    assert(!snapshots);
+    nv_kms.probe_modes = true;
+    check(c, 3, 42, 0, true);
+    assert(snapshots == 1);
+    nv_kms.probe_modes = false;
     audio_edid = false;
     marker = 43;
     check(c, 3, 43, 0, false);

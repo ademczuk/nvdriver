@@ -1948,7 +1948,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        if self.server.object(client, handle).is_none() {
+        // Both must exist, as in `serverInterMap`: a reservation for a number without an object would
+        // outlive the object that gets this number later.
+        if self.server.object(client, dma).is_none() || self.server.object(client, handle).is_none()
+        {
             return status::OBJECT_NOT_FOUND;
         }
         let mem_offset = quad(top, 0x10);
@@ -5226,6 +5229,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5267,17 +5271,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(n) => n,
                     Err(st) => return st,
                 };
-                let server = &self.server;
-                match self
-                    .classes
-                    .memory
-                    .video_usage(gpu, |client, bytes, share| {
-                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
-                        pi::pid_info_add(params, count, pid, bytes, share);
-                    }) {
-                    Ok(()) => status::OK,
-                    Err(st) => st,
-                }
+                self.classes.memory.video_usage(
+                    gpu,
+                    |client| os.caller_ns_pid(self.server.client_pid(client).unwrap_or(0)),
+                    |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+                );
+                status::OK
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -5547,7 +5546,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
-                        if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os)
+                        if let Err(st) = self.classes.raise_semsurf_value(&rec, index, new_val, os)
                         {
                             return st;
                         }
@@ -5574,6 +5573,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     order: 0,
+                    wake_stamp: [0; 3],
                     threshold_pending: false,
                 };
                 self.classes.register_semsurf_waiter(&rec, waiter, os)

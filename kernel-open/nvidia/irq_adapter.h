@@ -39,6 +39,10 @@ int nv_rs_irq_register_cold_pci(struct nv_rs_pci *pci, unsigned int msi_config,
                                bool legacy_irq_present, struct nv_rs_irq **out);
 int nv_rs_irq_bind(struct nv_rs_irq *, const struct nv_rs_irq_ops *, void *context);
 #ifndef NV_RS_IRQ_HOST_FIXTURE
+struct pci_dev;
+void nv_rs_irq_stop_counts(struct pci_dev *pdev);
+void nv_rs_irq_first_enable(struct nv_rs_irq *irq, u32 pending, bool retriggered,
+                            u64 queued, void (*snapshot)(void *, u64 *));
 int nv_rs_irq_cold_capabilities(struct nv_rs_pci *pci, bool query_msix,
                                 unsigned int *msix_vectors, bool *msi_capable,
                                 bool *legacy_irq_present);

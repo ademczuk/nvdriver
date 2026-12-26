@@ -179,7 +179,7 @@ pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
         .ok_or(Error::Truncated)
 }
 
-// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
+// Use these instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
 // which the kernel-module gate refuses. Re-exported so the GSP/FSP/NVKV callers keep their paths.
 pub use crate::le::idx::{copy, zero};
 
@@ -402,9 +402,9 @@ impl InternalVramPlan {
 ///   initial alignment padding from a `pool_align`-aligned `int_floor` otherwise)
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
-/// - `headroom = (40 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (heuristic sizing
+/// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, cap)` (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
-///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
+///   limit: clamping to `[24 MiB, cap]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
 /// - `raw_internal = align_up(fixed + headroom, 2 MiB)`
 ///
@@ -428,9 +428,7 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     const PAGE_2M: u64 = 2 * MIB;
     const DISP_INSTMEM_BYTES: u64 = 0x1_0000;
     const SCRUB_AND_MARGIN_BYTES: u64 = 0x1_0000;
-    const GR_CTX_HEADROOM_SLOTS: u64 = 40;
     const MIN_HEADROOM_BYTES: u64 = 24 * MIB;
-    const MAX_HEADROOM_BYTES: u64 = 256 * MIB;
     const MAX_POOL_ALIGN: u64 = 64 * MIB;
     const MIN_CLIENT_BAR1_HEADROOM: u64 = 128 * MIB;
 
@@ -483,14 +481,31 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
+    // Allow parallel shader workers only with full BAR1 coverage. Use usable heap
+    // thresholds below nominal capacities to allow for firmware reservations.
+    let (slots, cap) = if spec.has_display
+        && spec.bar1_usable >= align_down(heap_end, PAGE_2M)
+        && heap >= 10 * 1024 * MIB
+    {
+        let cap_mib = if heap >= 28 * 1024 * MIB {
+            768
+        } else if heap >= 20 * 1024 * MIB {
+            512
+        } else {
+            256
+        };
+        (128, cap_mib * MIB)
+    } else {
+        (40, 256 * MIB)
+    };
     let raw_headroom = spec
         .gr_ctx_bytes
-        .saturating_mul(GR_CTX_HEADROOM_SLOTS)
+        .saturating_mul(slots)
         .saturating_add(heap / 512);
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
-    } else if raw_headroom > MAX_HEADROOM_BYTES {
-        MAX_HEADROOM_BYTES
+    } else if raw_headroom > cap {
+        cap
     } else {
         raw_headroom
     };
@@ -651,6 +666,30 @@ impl VfTlbInvalidate {
         }
         write(VF_MMU_INVALIDATE, command);
         wait()
+    }
+}
+
+/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
+/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
+/// operation status, including a timeout, but attachment loss ends MMIO.
+pub fn gb20x_evict_sysmem(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut expired: impl FnMut() -> bool,
+) {
+    let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
+    for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
+        let Some(start) = read(request) else { return };
+        let mut last = false;
+        loop {
+            let Some(done) = read(request + 4) else {
+                return;
+            };
+            if xal_uflush_completed(start, done) || last {
+                break;
+            }
+            last = expired();
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -2727,8 +2766,62 @@ pub fn walk_4k(
 pub trait V3Tables {
     fn rd64(&self, pa: u64) -> u64;
     fn wr64(&mut self, pa: u64, v: u64);
+    fn write_runs(&self) -> bool {
+        false
+    }
+    /// Finish all pending stores on the last entry of each contiguous run.
+    fn write_pte(&mut self, pa: u64, value: u64, _last: bool) {
+        self.wr64(pa, value);
+    }
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    fn large_vram(&self, _root: u64, _va: u64) -> bool {
+        false
+    }
+    // A live entry must change with one checked 64-bit store, with no BAR0 fallback.
+    fn large_read(&self, _pa: u64) -> Option<u64> {
+        None
+    }
+    fn large_write(&mut self, _pa: u64, _word: u64, _last: bool) -> Option<()> {
+        None
+    }
+    /// Waits until the table words stored so far are in video memory. A CPU fence only sends them off.
+    fn flush_tables(&mut self) -> Option<()> {
+        None
+    }
+    /// After a leaf at `va` was cleared: waits until no TLB of `root` can hold it any more.
+    fn leaf_gone(&mut self, _root: u64, _va: u64) -> Option<()> {
+        None
+    }
+    /// Handle a post-clear restore whose store or synchronization was not confirmed.
+    fn defer_leaf_restore(&mut self, _restore: V3LeafRestore) {}
+    /// Settle an outstanding restore before walking or changing any more entries.
+    fn confirm_leaf_restore(&mut self) -> Option<()> {
+        Some(())
+    }
+    fn discard_table(&mut self, _pa: u64) {}
+    fn large_leaf_installed(&mut self, _root: u64, _va: u64) {}
+    /// A split of the leaf at `va` has ended: published or given up.
+    fn large_leaf_split(&mut self, _root: u64, _va: u64, _published: bool) {}
+}
+
+/// A split stopped after clearing the large entry and before publishing the small table.
+pub struct V3LeafRestore {
+    pub root: u64,
+    va: u64,
+    // Zero after the checked write succeeds. Only synchronization then remains.
+    slot: u64,
+    leaf: u64,
+}
+
+impl V3LeafRestore {
+    pub fn confirm<T: V3Tables>(&mut self, t: &mut T) -> Option<()> {
+        if self.slot != 0 {
+            t.large_write(self.slot, self.leaf, true)?;
+            self.slot = 0;
+        }
+        t.leaf_gone(self.root, self.va)
+    }
 }
 
 /// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
@@ -2756,6 +2849,29 @@ pub const fn v3_range_pte(pa: u64, sys: bool, kind: u8, read_only: bool, volatil
     }
 }
 
+/// GB20x video SMSKED is reflected: no physical address, and always read/write atomic uncached.
+/// Callers reject unsupported read-only video requests with [`gb20x_range_attrs_valid`] first.
+/// Other kinds and system memory retain the existing version 3 range encoding.
+pub const fn gb20x_range_pte(
+    pa: u64,
+    sys: bool,
+    kind: u8,
+    read_only: bool,
+    volatile: bool,
+) -> u64 {
+    if !sys && kind as u64 == crate::uvm::mmu_v3::PTE_KIND_SMSKED_MESSAGE {
+        crate::uvm::mmu_v3::make_sked_reflected_pte()
+    } else {
+        v3_range_pte(pa, sys, kind, read_only, volatile)
+    }
+}
+
+/// Admission for a video range at both RM routing and the writer, before any table writes.
+/// Earlier GPUs and empty ranges keep their existing behavior.
+pub const fn gb20x_range_attrs_valid(gb20x: bool, pages: u64, kind: u8, read_only: bool) -> bool {
+    !gb20x || pages == 0 || !read_only || kind as u64 != crate::uvm::mmu_v3::PTE_KIND_SMSKED_MESSAGE
+}
+
 /// Splits a sparse MMU v3 PDE at `(t_pa, off)` (at directory level `depth`: 0=PD4..4=PD0) into a
 /// freshly allocated 4 KiB child table pre-filled with sparse entries for the child level.
 fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize) -> Option<u64> {
@@ -2781,10 +2897,117 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
     Some(child)
 }
 
+/// Replaces the 2 MiB leaf beside `small_slot` by a complete small table. Never from a valid leaf straight to
+/// valid 4 KiB entries: the card's TLBs could then hold both sizes for one address and lose the order of
+/// accesses. As in UVM's `block_gpu_pte_finish_split_2m` the slot is empty until the card has confirmed that
+/// the leaf is gone, and the pages that stay fault for that short time. The caller's flush and invalidate
+/// follow the publication, as after every other change. `None`: no update was published.
+/// The backend must settle any unconfirmed restore before walking this tree again.
+#[inline(never)]
+fn v3_split_2m<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    small_slot: u64,
+    leaf: u64,
+    update: core::ops::Range<u64>,
+    mut entry: impl FnMut(u64, u64) -> u64,
+) -> Option<()> {
+    use crate::uvm::mmu_v3;
+    let pt = t.alloc_table()?;
+    let runs = t.write_runs();
+    let pde = mmu_v3::make_single_pde(Some((pt, true)), false);
+    let filled = (0..512).try_for_each(|j| {
+        let old = mmu_v3::split_2m_pte(leaf, j as usize);
+        let word = if update.contains(&j) {
+            entry(j - update.start, old)
+        } else {
+            old
+        };
+        t.large_write(pt + j * 8, word, !runs || j == 511)
+    });
+    // Without an answer these stores may still be on their way: the table stays out of the pool.
+    let landed = t.flush_tables();
+    let cleared = landed
+        .and(filled)
+        .and_then(|()| t.large_write(small_slot - 8, 0, true));
+    let split = cleared
+        .and_then(|()| t.leaf_gone(root, va))
+        .and_then(|()| t.large_write(small_slot, pde, true));
+    if split.is_none() && landed.is_some() {
+        // Nothing pointed at the table yet, so the card knows the old leaf or nothing for this block, and the
+        // old leaf goes back. The second wait is for a "nothing" that a TLB may have noted meanwhile.
+        let stored = t.large_write(small_slot - 8, leaf, true).is_some();
+        let confirmed = stored && t.leaf_gone(root, va).is_some();
+        if cleared.is_some() && !confirmed {
+            t.defer_leaf_restore(V3LeafRestore {
+                root,
+                va,
+                slot: if stored { 0 } else { small_slot - 8 },
+                leaf,
+            });
+        }
+        t.discard_table(pt);
+    }
+    t.large_leaf_split(root, va, split.is_some());
+    split
+}
+
+/// Admission for the initial slice: whole 2 MiB-aligned video ranges, ordinary
+/// uncompressed kinds, and a physical address representable by the v3 PTE.
+pub const fn v3_large_vram_range(va: u64, pa: u64, pages: u64, kind: u8) -> bool {
+    if pages == 0 || pages & 511 != 0 || (va | pa) & 0x1f_ffff != 0 || !matches!(kind, 0 | 6) {
+        return false;
+    }
+    // The highest 4 KiB frame in the run has to fit, too.
+    const VIDEO_LIMIT: u64 = 1 << 40;
+    const VA_LIMIT: u64 = 1 << 57;
+    if pages > VIDEO_LIMIT >> 12 {
+        return false;
+    }
+    let bytes = pages << 12;
+    va < VA_LIMIT && bytes <= VA_LIMIT - va && pa < VIDEO_LIMIT && bytes <= VIDEO_LIMIT - pa
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V3LeafOp {
+    Split,
+    Map,
+    Clear,
+}
+
+pub fn v3_map_large_vram<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    mut entry: impl FnMut(u64) -> u64,
+) -> core::result::Result<(), u64> {
+    let runs = t.write_runs();
+    v3_update(t, root, va, n, true, runs, V3LeafOp::Map, |i, _| entry(i))
+}
+
+/// Clears regular mappings, optionally restoring sparse PTEs in the unmapped range.
+pub fn v3_clear_4k<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    fill: u64,
+) -> core::result::Result<(), u64> {
+    let runs = t.write_runs();
+    let leaf_op = if fill == 0 {
+        V3LeafOp::Clear
+    } else {
+        V3LeafOp::Split
+    };
+    v3_update(t, root, va, n, false, runs, leaf_op, |_, _| fill)
+}
+
 /// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(page index, old entry)`.
 /// `create`: make each missing directory and page table (splitting sparse PDEs into sparse-filled
 /// child tables so sibling pages stay sparse); otherwise pages without a page table are skipped.
-/// An entry that is a leaf PTE above the page table is never replaced. `Err` carries the pages already set.
+/// A GB20x 2 MiB leaf is split when enabled. `Err` carries the pages already set.
 pub fn v3_set_4k<T: V3Tables>(
     t: &mut T,
     root: u64,
@@ -2793,39 +3016,133 @@ pub fn v3_set_4k<T: V3Tables>(
     create: bool,
     mut entry: impl FnMut(u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
+    v3_update(t, root, va, n, create, false, V3LeafOp::Split, &mut entry)
+}
+
+/// Full replacements need no old PTE. Keep the scalar path for the module switch.
+pub fn v3_replace_4k<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    create: bool,
+    mut entry: impl FnMut(u64) -> u64,
+) -> core::result::Result<(), u64> {
+    let runs = t.write_runs();
+    v3_update(t, root, va, n, create, runs, V3LeafOp::Split, |i, _| {
+        entry(i)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v3_update<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    create: bool,
+    runs: bool,
+    leaf_op: V3LeafOp,
+    mut entry: impl FnMut(u64, u64) -> u64,
+) -> core::result::Result<(), u64> {
+    t.confirm_leaf_restore().ok_or(0u64)?;
     use crate::uvm::mmu_v3;
-    let mut pt_for = (u64::MAX, None);
-    for i in 0..n {
-        let cur = va + (i << 12);
-        if cur >> 21 != pt_for.0 {
-            let mut table = Some(root);
-            for (depth, off) in v3_dirs(cur).into_iter().enumerate() {
-                let Some(t_pa) = table else { break };
-                let e = t.rd64(t_pa + off);
-                table = match mmu_v3::pde_child(e) {
-                    Some(child) => Some(child),
-                    None if e & mmu_v3::PTE_VALID_TRUE != 0 && create => return Err(i),
-                    None if !create => None,
-                    None if mmu_v3::is_sparse_single_pde(e) => {
-                        Some(v3_split_sparse_pde(t, t_pa, off, depth).ok_or(i)?)
+    let mut done = 0;
+    while done < n {
+        let cur = va + (done << 12);
+        let large_vram = t.large_vram(root, cur);
+        let start = (cur >> 12) & 511;
+        let count = (n - done).min(512 - start);
+        let mut table = Some(root);
+        let mut publish = None;
+        for (depth, off) in v3_dirs(cur).into_iter().enumerate() {
+            let Some(parent) = table else { break };
+            let slot = parent + off;
+            let e = if large_vram {
+                t.large_read(slot).ok_or(done)?
+            } else {
+                t.rd64(slot)
+            };
+            if large_vram && depth == 4 && e == 0 {
+                let big_slot = slot - 8;
+                let big = t.large_read(big_slot).ok_or(done)?;
+                let leaf = big & mmu_v3::PTE_VALID_TRUE != 0;
+                let whole = count == 512;
+                let install = leaf_op == V3LeafOp::Map && whole && (big == 0 || leaf);
+                if install {
+                    t.large_write(big_slot, entry(done, big), true)
+                        .ok_or(done)?;
+                    t.large_leaf_installed(root, cur);
+                } else if leaf {
+                    if leaf_op == V3LeafOp::Clear && whole {
+                        t.large_write(big_slot, 0, true).ok_or(done)?;
+                    } else {
+                        v3_split_2m(t, root, cur, slot, big, start..start + count, |j, old| {
+                            entry(done + j, old)
+                        })
+                        .ok_or(done)?;
                     }
-                    None => {
-                        let child = t.alloc_table().ok_or(i)?;
-                        t.wr64(
-                            t_pa + off,
-                            mmu_v3::make_single_pde(Some((child, true)), false),
-                        );
-                        Some(child)
-                    }
-                };
+                }
+                if leaf || install {
+                    table = None;
+                    break;
+                }
             }
-            pt_for = (cur >> 21, table);
+            table = match mmu_v3::pde_child(e) {
+                Some(child) => Some(child),
+                None if !create => None,
+                None if e & mmu_v3::PTE_VALID_TRUE != 0 => return Err(done),
+                None if runs && depth == 4 => {
+                    let child = t.alloc_table().ok_or(done)?;
+                    let sparse = mmu_v3::is_sparse_single_pde(e);
+                    publish = Some((slot, sparse));
+                    Some(child)
+                }
+                None if mmu_v3::is_sparse_single_pde(e) => {
+                    Some(v3_split_sparse_pde(t, parent, off, depth).ok_or(done)?)
+                }
+                None => {
+                    let child = t.alloc_table().ok_or(done)?;
+                    let pde = mmu_v3::make_single_pde(Some((child, true)), false);
+                    if large_vram {
+                        if t.large_write(slot, pde, true).is_none() {
+                            t.discard_table(child);
+                            return Err(done);
+                        }
+                    } else {
+                        t.wr64(slot, pde);
+                    }
+                    Some(child)
+                }
+            };
         }
-        if let Some(pt) = pt_for.1 {
-            let a = pt + ((cur >> 12) & 0x1ff) * 8;
-            let old = t.rd64(a);
-            t.wr64(a, entry(i, old));
+        if let Some(pt) = table {
+            // On a sparse split write the untouched siblings in the same run.
+            let sparse = publish.is_some_and(|(_, sparse)| sparse);
+            let range = if sparse { 0..512 } else { start..start + count };
+            let end = range.end;
+            for j in range {
+                let a = pt + j * 8;
+                if runs {
+                    let value = if (start..start + count).contains(&j) {
+                        entry(done + (j - start), 0)
+                    } else {
+                        mmu_v3::make_sparse_pte()
+                    };
+                    t.write_pte(a, value, j + 1 == end);
+                } else {
+                    let old = t.rd64(a);
+                    t.wr64(a, entry(done + (j - start), old));
+                }
+            }
+            if let Some((slot, clear_big)) = publish {
+                if clear_big {
+                    t.wr64(slot - 8, 0);
+                }
+                t.wr64(slot, mmu_v3::make_single_pde(Some((pt, true)), false));
+            }
         }
+        done += count;
     }
     Ok(())
 }
@@ -2868,6 +3185,7 @@ pub fn v3_sparsify<T: V3Tables>(
     va: u64,
     pages_n: u64,
 ) -> core::result::Result<(), u64> {
+    t.confirm_leaf_restore().ok_or(0u64)?;
     use crate::uvm::mmu_v3;
     let sparse_pde = mmu_v3::make_sparse_single_pde(false);
     let sparse_pte = mmu_v3::make_sparse_pte();
@@ -2954,7 +3272,9 @@ pub fn v3_unsparsify<T: V3Tables>(
     va: u64,
     pages_n: u64,
 ) -> core::result::Result<(), u64> {
+    t.confirm_leaf_restore().ok_or(0u64)?;
     use crate::uvm::mmu_v3;
+    let runs = t.write_runs();
     let mut done = 0u64;
     while done < pages_n {
         let cur = va + (done << 12);
@@ -2998,23 +3318,45 @@ pub fn v3_unsparsify<T: V3Tables>(
         let step = rem.min(512 - pt_idx);
         let big = t.rd64(pd0 + slot_off);
         let small = t.rd64(pd0 + slot_off + 8);
-        if mmu_v3::is_sparse_single_pde(small) || (small == 0 && mmu_v3::is_sparse_single_pde(big))
-        {
-            if (cur & 0x1f_ffff) == 0 && step == 512 {
-                t.wr64(pd0 + slot_off, 0);
-                t.wr64(pd0 + slot_off + 8, 0);
+        if t.large_vram(root, cur) && small == 0 && big & mmu_v3::PTE_VALID_TRUE != 0 {
+            if step == 512 {
+                t.large_write(pd0 + slot_off, 0, true).ok_or(done)?;
             } else {
-                let pt = v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?;
-                for idx in pt_idx..pt_idx + step {
-                    t.wr64(pt + idx * 8, 0);
-                }
+                v3_split_2m(
+                    t,
+                    root,
+                    cur,
+                    pd0 + slot_off + 8,
+                    big,
+                    pt_idx..pt_idx + step,
+                    |_, _| 0,
+                )
+                .ok_or(done)?;
             }
             done += step;
             continue;
         }
-        if let Some(pt) = mmu_v3::pde_child(small) {
-            for idx in pt_idx..pt_idx + step {
-                t.wr64(pt + idx * 8, 0);
+        let pt = if mmu_v3::is_sparse_single_pde(small)
+            || (small == 0 && mmu_v3::is_sparse_single_pde(big))
+        {
+            if (cur & 0x1f_ffff) == 0 && step == 512 {
+                t.wr64(pd0 + slot_off, 0);
+                t.wr64(pd0 + slot_off + 8, 0);
+                done += step;
+                continue;
+            }
+            Some(v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?)
+        } else {
+            mmu_v3::pde_child(small)
+        };
+        if let Some(pt) = pt {
+            let end = pt_idx + step;
+            for idx in pt_idx..end {
+                if runs {
+                    t.write_pte(pt + idx * 8, 0, idx + 1 == end);
+                } else {
+                    t.wr64(pt + idx * 8, 0);
+                }
             }
         }
         done += step;
@@ -3144,6 +3486,7 @@ pub struct SystemInfo {
     pub io: u64,
     /// `gpuEncodeDomainBusDevice(domain, bus, PCI_SLOT(devfn))`: `(domain << 32) | (bus << 8) | slot`.
     pub bdf: u64,
+    pub console_mem_size: u64,
     pub max_user_va: u64,
     pub pci_config_mirror_base: u32,
     pub pci_config_mirror_size: u32,
@@ -3177,6 +3520,7 @@ impl Default for SystemInfo {
             bar3: 0,
             io: 0,
             bdf: 0,
+            console_mem_size: 0,
             max_user_va: 0,
             pci_config_mirror_base: 0,
             pci_config_mirror_size: 0,
@@ -3217,6 +3561,8 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     wr64(out, 0x10, s.bar3)?;
     wr64(out, 0x18, s.io)?;
     wr64(out, 0x20, s.bdf)?;
+    // 580 _nv054780rm stores ReservedConsoleDispMemSize at RPC header + 0x60.
+    wr64(out, 0x40, s.console_mem_size)?;
     wr64(out, 0x48, s.max_user_va)?;
     wr32(out, 0x50, s.pci_config_mirror_base)?; // pciConfigMirrorBase
     wr32(out, 0x54, s.pci_config_mirror_size)?; // pciConfigMirrorSize
@@ -3406,11 +3752,15 @@ pub struct StaticInfo {
     pub subdevice: u32,
     pub engine_caps: [u32; 3],
     pub uuid: Option<[u8; 16]>,
+    /// Exclusive end of the console reservation sent at boot.
+    pub console_mem_size: u64,
+    /// At least one usable range in the static table overlapped the console.
+    pub console_clipped: bool,
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
-    /// GSP-RM 615: what the heap size the stock CPU-RM reports depends on in this region table
-    /// (`fb_heap_gmc::PmaRegions::total`); all zero when not known (580).
+    /// What the heap size the stock CPU-RM reports depends on in this region table
+    /// (`fb_heap_gmc::PmaRegions::total`).
     pub pma: crate::gpu::fb_heap_gmc::PmaRegions,
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
@@ -3495,10 +3845,46 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+impl StaticInfo {
+    /// Clip before ranking regions or accounting PMA bytes. The firmware's
+    /// reserved tail still comes off the original inclusive limit.
+    pub(crate) fn add_fb_region(
+        &mut self,
+        base: u64,
+        limit: u64,
+        reserved: u64,
+        protected: bool,
+        best: &mut u64,
+    ) -> Option<()> {
+        if limit <= base || reserved >= limit - base {
+            return Some(());
+        }
+        let end = limit.checked_add(1)?;
+        let start = base.max(self.console_mem_size);
+        self.console_clipped |= start > base && (!protected || reserved == 0);
+        self.pma.add_region(start, limit, reserved, protected)?;
+        if !protected && limit - reserved > start {
+            let len = end - reserved - start;
+            if len > *best {
+                *best = len;
+                self.heap_base = start;
+                self.heap_limit = limit - reserved;
+            }
+        }
+        Some(())
+    }
+}
+
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_with_console(b, 0)
+}
+
+/// Decode the 580 reply using the reservation sent in GSP_SET_SYSTEM_INFO.
+pub fn parse_static_info_with_console(b: &[u8], console_mem_size: u64) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
     let mut s = StaticInfo {
+        console_mem_size,
         fb_length: rd64(b, FB_LENGTH)?,
         bar1_pde: rd64(b, BAR1_PDE)?,
         bar2_pde: rd64(b, BAR2_PDE)?,
@@ -3530,15 +3916,8 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
         let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
         let protected = rd8(b, e + 0x1e)? != 0;
-        if protected || limit <= base {
-            continue;
-        }
-        let len = limit - base + 1;
-        if len > reserved && len - reserved > best {
-            best = len - reserved;
-            s.heap_base = base;
-            s.heap_limit = limit - reserved;
-        }
+        s.add_fb_region(base, limit, reserved, protected, &mut best)
+            .ok_or(Error::BadLayout)?;
     }
     if best == 0 {
         return Err(Error::NotFound);
@@ -3875,6 +4254,43 @@ mod tests {
             || now.set(now.get() + 1000),
         );
         (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_stops_on_bus_loss() {
+        for start in [u32::MAX, 201] {
+            let mut reads = [start, u32::MAX].into_iter();
+            gb20x_evict_sysmem(
+                |_| Some(reads.next().unwrap()),
+                || panic!("polled after bus loss"),
+            );
+            assert_eq!(reads.len(), usize::from(start == u32::MAX));
+        }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_token_order() {
+        let mut reads = [
+            (0x10_f800, 0),
+            (0x10_f804, 0xffff_ff74), // 140 behind, still pending
+            (0x10_f804, 0xffff_ff73), // 141 behind
+            (0x10_f810, 0x7fff_ffff),
+            (0x10_f814, 0x8000_0000), // newer token after wrap
+            (0xb8_0f10, 7),
+            (0xb8_0f14, 0x8000_0007),
+            (0xb8_0f14, 7), // final sample after timeout
+        ]
+        .into_iter();
+        let mut timeouts = [false, true].into_iter();
+        gb20x_evict_sysmem(
+            |reg| {
+                let (expected, value) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(value)
+            },
+            || timeouts.next().unwrap(),
+        );
+        assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
     #[test]
@@ -4748,6 +5164,7 @@ mod tests {
         };
         let s = SystemInfo {
             bdf: (1u64 << 32) | (0xb3 << 8) | 2,
+            console_mem_size: 0x30_0000,
             pci_config_mirror_base: 0x09_2000,
             pci_config_mirror_size: 0x1000,
             behind_bridge: true,
@@ -4766,6 +5183,7 @@ mod tests {
         };
         write_system_info(&mut buf, &s).unwrap();
         assert_eq!(rd64(&buf, 0x20).unwrap(), s.bdf);
+        assert_eq!(rd64(&buf, 0x40).unwrap(), s.console_mem_size);
         assert_eq!(rd32(&buf, 0x50).unwrap(), 0x09_2000);
         assert_eq!(rd32(&buf, 0x54).unwrap(), 0x1000);
         assert_eq!(rd64(&buf, 0x70).unwrap(), 1);
@@ -5580,7 +5998,7 @@ mod tests {
         .expect("GB205 ReBAR plan");
 
         assert_eq!(rebar.int_floor % (64 * MIB), 0);
-        assert!(rebar.internal_bytes >= 160 * MIB && rebar.internal_bytes <= 192 * MIB);
+        assert!(rebar.internal_bytes >= 312 * MIB && rebar.internal_bytes <= 384 * MIB);
         assert_eq!(rebar.int_top - rebar.int_floor, rebar.internal_bytes);
         assert_eq!(rebar.client_base, heap_base);
         assert_eq!(rebar.client_last, rebar.int_floor - 1);
@@ -5636,13 +6054,120 @@ mod tests {
         })
         .expect("AD102 plan");
 
-        assert_eq!(plan.internal_bytes, 174 * MIB);
+        assert_eq!(plan.internal_bytes, 380 * MIB);
         assert_eq!(plan.int_top, 0x5_ed00_0000);
-        assert_eq!(plan.int_floor, plan.int_top - 174 * MIB);
+        assert_eq!(plan.int_floor, plan.int_top - 380 * MIB);
         assert_eq!(plan.client_base, heap_base);
         assert_eq!(plan.client_last, plan.int_floor - 1);
         assert!(plan.pt_wc_eligible(bar1_usable));
-        assert_eq!(512 * MIB - plan.internal_bytes, 338 * MIB);
+        assert_eq!(512 * MIB - plan.internal_bytes, 132 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_ad107_8g_holds_parallel_shader_workers() {
+        const GIB: u64 = 1 << 30;
+
+        // RTX 4060 Laptop (AD107, 8 GiB, ReBAR): static info and GR0 buffer sizes from its boot log.
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(8 * GIB, 0x1_ffc0_0000, false).unwrap();
+        let gr_ctx_bytes = 0xd_e000 + 0x8000 + 0x4000;
+        let gr_global_bytes = 0x3000 + 0x2_0000 + 0x25e_9000 + 0x8_0000;
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 0x204_0000,
+            heap_limit: 0x1_eda4_ffff,
+            bar1_usable,
+            vram_limit_mb: 0,
+            gr_global_bytes,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("AD107 plan");
+
+        assert_eq!(plan.internal_bytes, 92 * (1 << 20));
+        // A Vulkan device holds 3 GR contexts: 12 shader workers beside 7 desktop processes.
+        let free = plan.internal_bytes - gr_global_bytes - bar1_pt_bytes - 0x2_0000;
+        assert!(
+            free / gr_ctx_bytes >= (12 + 7) * 3,
+            "{}",
+            free / gr_ctx_bytes
+        );
+        assert!(plan.pt_wc_eligible(bar1_usable));
+    }
+
+    #[test]
+    fn desktop_pool_capacity() {
+        const MIB: u64 = 1 << 20;
+        for (ctx, expected) in [(3, 512), (4, 640), (5, 768), (6, 832)] {
+            let spec = InternalVramSpec {
+                heap_base: 128 * MIB,
+                heap_limit: 32512 * MIB - 1,
+                bar1_usable: 32766 * MIB,
+                vram_limit_mb: 0,
+                gr_global_bytes: 64 * MIB - 272 * 1024 - 0x2_0000,
+                gr_global_max_align: 0x10000,
+                gr_ctx_bytes: ctx * MIB,
+                bar1_pt_bytes: 272 * 1024,
+                has_display: true,
+            };
+            let plan = plan_internal_vram_split(spec).unwrap();
+            assert_eq!(plan.internal_bytes, expected * MIB);
+            assert_eq!(plan.client_last + 1, (32512 - expected) * MIB);
+            assert!((plan.internal_bytes - 94 * MIB) / spec.gr_ctx_bytes >= 64);
+            for guarded in [
+                InternalVramSpec {
+                    has_display: false,
+                    ..spec
+                },
+                InternalVramSpec {
+                    bar1_usable: 254 * MIB,
+                    ..spec
+                },
+            ] {
+                assert!(plan_internal_vram_split(guarded).unwrap().internal_bytes <= 320 * MIB);
+            }
+        }
+    }
+
+    /// The sizes one RTX 5090 (32 GB, full BAR1, two screens) logged at its starts, and the same context set on
+    /// smaller cards: the 8 GB card keeps its pool, every larger class has a cap of its own.
+    #[test]
+    fn plan_internal_vram_split_gb202_32g_logged_sizes() {
+        const MIB: u64 = 1 << 20;
+        let spec = |fb_length: u64, heap_base: u64, heap_limit: u64| {
+            let (bar1_usable, bar1_pt_bytes) =
+                bar1_usable_and_pt_bytes(32 << 30, fb_length, true).unwrap();
+            InternalVramSpec {
+                heap_base,
+                heap_limit,
+                bar1_usable,
+                vram_limit_mb: 0,
+                gr_global_bytes: 0x340_3000,
+                gr_global_max_align: 0x1_0000,
+                gr_ctx_bytes: 0x37_7000 + 0x2_a000 + 0x9000,
+                bar1_pt_bytes,
+                has_display: true,
+            }
+        };
+        // Without and with the firmware's picture at the bottom: the same pool, below WPR2 (0x7_e940_0000).
+        for heap_base in [0, 0x168_0000] {
+            let plan =
+                plan_internal_vram_split(spec(0x7_f5f0_0000, heap_base, 0x7_e0e1_ffff)).unwrap();
+            assert_eq!(
+                (plan.int_floor, plan.int_top),
+                (0x7_bc40_0000, 0x7_e0e0_0000)
+            );
+            assert_eq!(
+                (plan.client_base, plan.client_last),
+                (heap_base, 0x7_bc3f_ffff)
+            );
+        }
+        for (gib, mib) in [(8u64, 214), (12, 310), (16, 310), (24, 566), (32, 586)] {
+            let plan =
+                plan_internal_vram_split(spec(gib << 30, 0, (gib << 30) - 512 * MIB - 1)).unwrap();
+            assert_eq!(plan.internal_bytes / MIB, mib, "{gib} GB");
+        }
     }
 
     #[test]
@@ -8172,6 +8697,83 @@ mod tests {
     }
 
     #[test]
+    fn gb20x_range_admission_only_rejects_nonempty_read_only_video_smsked() {
+        // (GB20x, pages, kind, RO, accepted): video admission, independent of PA/cache choice.
+        for (gb20x, pages, kind, read_only, accepted) in [
+            (false, 1, 0xf, true, true),
+            (false, 512, 0xf, true, true),
+            (true, 0, 0xf, true, true),
+            (true, 1, 0xf, false, true),
+            (true, 512, 0xf, false, true),
+            (true, 1, 0xf, true, false),
+            (true, 512, 0xf, true, false),
+            (true, 1, 0, true, true),
+            (true, 1, 6, true, true),
+            (true, 1, 0xff, true, true),
+        ] {
+            assert_eq!(
+                gb20x_range_attrs_valid(gb20x, pages, kind, read_only),
+                accepted,
+                "gb20x={gb20x} pages={pages} kind={kind:#x} RO={read_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn gb20x_range_pte_reflects_only_video_smsked() {
+        for pa in [0, 0x3_0000, 0x1_2345_6000, 0x000f_ffff_ffff_f000] {
+            for volatile in [false, true] {
+                assert_eq!(gb20x_range_pte(pa, false, 0xf, false, volatile), 0x0f0f);
+                for read_only in [false, true] {
+                    // System SMSKED retains PA, coherent aperture, ACD and protection/caching.
+                    let flags = 0xf85
+                        | if volatile { 8 } else { 0 }
+                        | if read_only { 0x60 } else { 0 };
+                    assert_eq!(gb20x_range_pte(pa, true, 0xf, read_only, volatile), pa | flags);
+                    // The original helper still encodes earlier MMU v3 video SMSKED verbatim.
+                    assert_eq!(
+                        v3_range_pte(pa, false, 0xf, read_only, volatile),
+                        pa | (flags & !4)
+                    );
+                    for kind in 0..0xf {
+                        for sys in [false, true] {
+                            assert_eq!(
+                                gb20x_range_pte(pa, sys, kind, read_only, volatile),
+                                v3_range_pte(pa, sys, kind, read_only, volatile)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gb20x_range_writes_addressless_smsked_across_directory_boundaries() {
+        use crate::uvm::mmu_v3;
+        let root = 0x1000;
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 32,
+        };
+        // Aligned 2 MiB, and unaligned ranges spanning 2 MiB / 512 MiB boundaries.
+        for va in [0x1_2000_0000, 0x1_203f_f000, 0x1_3fff_f000] {
+            v3_set_4k(&mut f, root, va, 512, true, |i, _| {
+                gb20x_range_pte(0x8000_0000 + (i << 12), false, 0xf, false, false)
+            })
+            .unwrap();
+            for i in 0..512 {
+                let at = va + (i << 12);
+                assert_eq!(
+                    walk_4k(&v3_dirs(at), root, at, |a| f.rd64(a), mmu_v3::pde_child),
+                    (5, 0x0f0f, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn v3_set_4k_maps_the_whole_range_where_the_v3_walk_reads_it() {
         use crate::uvm::mmu_v3;
         let pde = |pa| mmu_v3::make_single_pde(Some((pa, true)), false);
@@ -8307,6 +8909,20 @@ mod tests {
         assert_eq!(walk(&f, target + 0x2000), (5, sparse_pte, 0));
         // Second 512 MiB slot is still a single sparse PD1 entry.
         assert_eq!(f.rd64(pd1 + v3_dirs(base + 0x2000_0000)[3]), sparse_pde);
+
+        // Sparse unmap/rollback restores small PTEs, not directory encodings, without allocating.
+        let used = f.next;
+        v3_set_4k(&mut f, root, target, 2, false, |_, _| sparse_pte).unwrap();
+        assert_eq!(f.next, used);
+        for i in 0..2 {
+            assert_eq!(walk(&f, target + (i << 12)), (5, sparse_pte, 0));
+        }
+        // Ordinary unmap clears only its pages; an absent subtree requires no tables.
+        v3_set_4k(&mut f, root, target, 1, false, |_, _| 0).unwrap();
+        assert_eq!(walk(&f, target), (5, 0, 0));
+        assert_eq!(walk(&f, target + 0x1000), (5, sparse_pte, 0));
+        v3_set_4k(&mut f, root, base + 0x8000_0000, 1, false, |_, _| 0).unwrap();
+        assert_eq!(f.next, used);
 
         // Partial unsparsify of 1 page in the second 512 MiB splits PD1 -> PD0 -> PT, zeroing only that page.
         let partial = base + 0x2000_0000 + 0x5000;

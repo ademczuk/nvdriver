@@ -427,6 +427,7 @@ pub(super) struct TestOs {
     pub file_owner: u64,
     /// The caller's PID namespace view of global PIDs; empty: the init namespace.
     pub ns_pids: BTreeMap<u32, u32>,
+    ns_calls: core::cell::Cell<usize>,
 }
 
 impl OsMemory for TestOs {
@@ -541,6 +542,7 @@ impl OsMemory for TestOs {
 
     fn unmap_video(&mut self, _: u32, _: u64) {}
     fn caller_ns_pid(&self, pid: u32) -> u32 {
+        self.ns_calls.set(self.ns_calls.get() + 1);
         if self.ns_pids.is_empty() {
             pid
         } else {
@@ -7227,7 +7229,34 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     put(&mut info, 0, 2);
     put(&mut info, 8, 7);
     put(&mut info, 80, 100);
+    // Two more video handles of the same client cost no extra namespace translation.
+    for handle in [0x7010, 0x7011] {
+        let offset = u64::from(handle) << 12;
+        world
+            .node
+            .classes
+            .memory
+            .insert(crate::rmapi::memory::Object {
+                client: clients[0],
+                handle,
+                gpu: GPU,
+                size: 4096,
+                backing: crate::rmapi::memory::Backing::Video {
+                    offset,
+                    bytes: 4096,
+                    page: 4096,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+    }
+    world.os.ns_calls.set(0);
     let (st, info) = world.control(SUBDEVICE, pi::CMD_GET_PID_INFO, &info);
+    assert_eq!(world.os.ns_calls.get(), 2, "one translation per client");
     assert_eq!(st, 0);
     let private = |at: usize| u64::from_le_bytes(info[at..at + 8].try_into().unwrap());
     assert!(private(24) > 0, "namespace PID 7 gets its VRAM use");

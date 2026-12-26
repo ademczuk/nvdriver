@@ -31,7 +31,7 @@ static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
-struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
+struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; struct { u32 core_channel_class; } caps; };
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
@@ -58,7 +58,7 @@ static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (voi
 CASES = r'''
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
 int main(void) {
-    static u8 bar[0x10000 + 4 * 0x1000];
+    static u8 bar[0x10000 + 8 * 0x1000];
     struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
     struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .rm_device_id = 7 } };
     u32 args[9];
@@ -99,6 +99,12 @@ int main(void) {
     /* committed head: busy reported; request bit clear still skips */
     dev.heads[1].active = true;
     now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 1);
+    /* On CA7D head 1 uses Window 2. Busy Window 1 belongs to head 0. */
+    dev.caps.core_channel_class = 0xca7dU;
+    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 0);
+    ctrl(&dev, 2)[1] = 8;
+    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 1);
+    ctrl(&dev, 2)[1] = 0; dev.caps.core_channel_class = 0;
     now_us = 0; RUN(1, 0, 0); assert(rc == 0 && args[6] == 0);
     /* active head without a window channel: nothing to wait on, skipped */
     dev.win_ready[1] = false;
@@ -140,7 +146,9 @@ class IdleBaseChannelTests(unittest.TestCase):
         code = (ROOT / 'nvidia_rs_modeset.c').read_text()
         start = code.index('static bool nv_rs_modeset_file_is_owner(')
         end = code.index('static long nv_rs_modeset_declare_dynamic_dpy_interest(')
-        handler = code[start:end]
+        mapping = code[code.index('static inline bool nvdisp_core_is_ca7d('):
+                       code.index('static void kms_init_rm_display_session(')]
+        handler = mapping + code[start:end]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / 'probe'
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],

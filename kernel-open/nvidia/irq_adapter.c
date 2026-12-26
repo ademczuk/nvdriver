@@ -9,6 +9,9 @@
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/module.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/version.h>
 #include "gpu_owner.h"
 #endif
@@ -22,6 +25,13 @@
 #endif
 #define NV_RS_PCI_IRQ_INTX PCI_IRQ_INTX
 struct nv_rs_irq_vector { struct nv_rs_irq *owner; unsigned int index; int linux_irq; bool requested; };
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+struct event_sample {
+    struct delayed_work work;
+    struct nv_rs_irq *irq;
+    bool done;
+};
+#endif
 struct nv_rs_irq {
     struct nv_rs_pci *pci;
     struct pci_dev *pdev;
@@ -31,8 +41,127 @@ struct nv_rs_irq {
     void *context;
     unsigned int count, mode;
     bool armed, lines_enabled, pinned_module;
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+    struct list_head event_link;
+    u64 event_start;
+    void (*snapshot)(void *, u64 *);
+    struct event_sample minute, final;
+#endif
     struct nv_rs_irq_vector vectors[];
 };
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+/* Private to registration, sysfs and close. Workers never take this or RM locks.
+ * Disable drains both before another enable can inspect the completed slots. */
+static DEFINE_MUTEX(event_lock);
+static LIST_HEAD(event_owners);
+static bool event_counts;
+
+static void event_sample(struct work_struct *work)
+{
+    struct event_sample *sample = container_of(to_delayed_work(work), struct event_sample, work);
+    struct nv_rs_irq *irq = sample->irq;
+    struct device *dev = &irq->pdev->dev;
+    u64 v[8], seconds;
+
+    if (!READ_ONCE(event_counts))
+        return;
+    seconds = div_u64(get_jiffies_64() - irq->event_start, HZ);
+    irq->snapshot(irq->context, v);
+    dev_info(dev, "events: so far (%llus, interrupts, GR0 seen, posts, busy retries) %llx %llx %llx %llx\n",
+             seconds, v[0], v[1], v[2], v[3]);
+    dev_info(dev, "events: so far (%llus, GSP seen, DISP seen, unhandled GSP, unhandled DISP) %llx %llx %llx %llx\n",
+             seconds, v[4], v[5], v[6], v[7]);
+    sample->done = true;
+}
+
+static void event_schedule(struct nv_rs_irq *irq)
+{
+    u64 age = get_jiffies_64() - irq->event_start;
+
+    /* Only future deadlines, except for one immediate final sample. */
+    if (age <= 60 * HZ && !irq->minute.done)
+        schedule_delayed_work(&irq->minute.work, 60 * HZ - age);
+    if (!irq->final.done)
+        schedule_delayed_work(&irq->final.work, age < 600 * HZ ? 600 * HZ - age : 0);
+}
+
+static void event_cancel(struct nv_rs_irq *irq)
+{
+    cancel_delayed_work_sync(&irq->minute.work);
+    cancel_delayed_work_sync(&irq->final.work);
+}
+
+static int event_counts_set(const char *val, const struct kernel_param *kp)
+{
+    struct nv_rs_irq *irq;
+    bool enable;
+    int rc = kstrtobool(val, &enable);
+
+    if (rc)
+        return rc;
+    mutex_lock(&event_lock);
+    if (enable != event_counts) {
+        WRITE_ONCE(event_counts, enable);
+        list_for_each_entry(irq, &event_owners, event_link) {
+            if (enable)
+                event_schedule(irq);
+            else
+                event_cancel(irq);
+        }
+    }
+    mutex_unlock(&event_lock);
+    return 0;
+}
+
+static const struct kernel_param_ops event_counts_ops = {
+    .set = event_counts_set,
+    .get = param_get_bool,
+};
+module_param_cb(event_counts, &event_counts_ops, &event_counts, 0644);
+MODULE_PARM_DESC(event_counts, "Log event counts at 60 and 600 seconds from first enable. "
+                 "Enabling after 600 seconds prints one pair immediately if still due.");
+
+void nv_rs_irq_first_enable(struct nv_rs_irq *irq, u32 pending, bool retriggered,
+                            u64 queued, void (*snapshot)(void *, u64 *))
+{
+    irq->event_start = get_jiffies_64();
+    dev_info(&irq->pdev->dev, "events: first enable (pending hex, retriggered, queued) %08x %u %llu\n",
+             pending, retriggered, queued);
+    irq->minute.irq = irq;
+    irq->final.irq = irq;
+    INIT_DELAYED_WORK(&irq->minute.work, event_sample);
+    INIT_DELAYED_WORK(&irq->final.work, event_sample);
+    mutex_lock(&event_lock);
+    irq->snapshot = snapshot;
+    list_add(&irq->event_link, &event_owners);
+    if (event_counts)
+        event_schedule(irq);
+    mutex_unlock(&event_lock);
+}
+
+/* Both live and lost close, before the IRQ context or PCI lease can retire. */
+static void event_stop_locked(struct nv_rs_irq *irq)
+{
+    if (!irq->snapshot)
+        return;
+    list_del(&irq->event_link);
+    event_cancel(irq);
+    irq->snapshot = NULL;
+}
+
+/* Lost-device suspend can deliberately retain the entire IRQ owner. */
+void nv_rs_irq_stop_counts(struct pci_dev *pdev)
+{
+    struct nv_rs_irq *irq, *next;
+
+    mutex_lock(&event_lock);
+    list_for_each_entry_safe(irq, next, &event_owners, event_link)
+        if (irq->pdev == pdev)
+            event_stop_locked(irq);
+    mutex_unlock(&event_lock);
+}
+#endif
+
 /* Per-vector accounting.  A display session that runs without a single DISP
  * interrupt can be either "the engine never raised it" or "it was raised and
  * the top half dropped it"; these counters separate the two without a
@@ -392,6 +521,11 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
     int error;
     bool pinned_module;
     if (!owner) return -EINVAL;
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+    mutex_lock(&event_lock);
+    event_stop_locked(owner);
+    mutex_unlock(&event_lock);
+#endif
     error = irq_quiesce(owner, hardware_live);
     if (error) {
         bool forced_teardown = false;

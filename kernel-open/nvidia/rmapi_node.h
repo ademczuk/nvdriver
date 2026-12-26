@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
+#include "sleep_guard.h"
+int nv_rs_sleep_prepare(void);
+void nv_rs_sleep_complete(void);
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;

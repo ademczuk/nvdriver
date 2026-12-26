@@ -7823,7 +7823,8 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         ),
         0
     );
-    assert!(p_01a3.iter().all(|&b| b == 0));
+    assert_eq!(p_01a3[0], 0);
+    assert!(p_01a3[1..].iter().all(|&b| b == 0xff));
 
     let mut p_3083 = std::vec![0xa5u8; 40];
     assert_eq!(
@@ -7839,7 +7840,7 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
 
     // Under Abi::Gmc (615/620/621), 0x2080_01a3 (320 B, CPU-RM local, no ROUTE_TO_PHYSICAL)
-    // runs the native zero-and-OK body rather than returning NOT_SUPPORTED.
+    // runs the native body (`state` only) rather than returning NOT_SUPPORTED.
     crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
     let mut p_01a3_gmc = std::vec![0xffu8; 320];
     let st_gmc = run_ctrl(
@@ -7850,7 +7851,8 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st_gmc, 0);
-    assert!(p_01a3_gmc.iter().all(|&b| b == 0));
+    assert_eq!(p_01a3_gmc[0], 0);
+    assert!(p_01a3_gmc[1..].iter().all(|&b| b == 0xff));
 }
 
 #[test]
@@ -7936,7 +7938,8 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
 
     assert_eq!(rc, 0);
     assert_eq!(word(&top, 28), 0);
-    assert!(params.iter().all(|&b| b == 0));
+    assert_eq!(params[0], 0);
+    assert!(params[1..].iter().all(|&b| b == 0xff));
     assert!(node.server.resource_meta(cl, dev).is_some());
     assert!(node.server.resource_meta(cl, sub).is_some());
 
@@ -8793,6 +8796,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     struct TestOs {
         next_tok: u64,
         sem_buf: [u8; 4096],
+        last_advance: Option<u64>,
+        race: Option<u64>,
         unmapped_io: u32,
     }
     impl OsMemory for TestOs {
@@ -8920,6 +8925,35 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
                 .ok_or(status::INVALID_ARGUMENT)
         }
+        fn semsurf_written(&mut self, _: u32, _: u32, _: u64, value: u64) {
+            self.last_advance = Some(value);
+        }
+        fn check_atomic_backing(&self, _: u32, _: OsToken, _: u64, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            off: u64,
+            old: u64,
+            new: u64,
+        ) -> Result<u64, NvStatus> {
+            if let Some(later) = self.race.take() {
+                assert_eq!(
+                    self.kernel_write(gpu, pages, off, &later.to_le_bytes()),
+                    status::OK
+                );
+            }
+            let seen = self.kernel_read_u64_status(gpu, pages, off)?;
+            if old == seen {
+                assert_eq!(
+                    self.kernel_write(gpu, pages, off, &new.to_le_bytes()),
+                    status::OK
+                );
+            }
+            Ok(seen)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
             if off + bytes.len() <= self.sem_buf.len() {
@@ -8951,6 +8985,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let mut os = TestOs {
         next_tok: 0,
         sem_buf: [0u8; 4096],
+        last_advance: None,
+        race: None,
         unmapped_io: 0,
     };
     let mut engine = NoEngine;
@@ -9243,6 +9279,40 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert_eq!(os.kernel_read_u64(1, 0x00), Some(8));
 
+    // A competing GPU write wins after the initial read, before the CAS.
+    wait_auto[16..24].copy_from_slice(&9u64.to_le_bytes());
+    os.race = Some(12);
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut wait_auto,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
+    assert_eq!(os.kernel_read_u64(1, 0), Some(12));
+    // Explicit SET_VALUE can still go backwards.
+    ctrl_top[8..12].copy_from_slice(&0x00da_0004u32.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let mut reset = [0u8; 16];
+    reset[8..16].copy_from_slice(&8u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut reset,
+        &mut writes,
+    );
+    assert_eq!(os.kernel_read_u64(1, 0), Some(8));
+    ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
+
     let mut wait_p = [0u8; 32];
     wait_p[8..16].copy_from_slice(&5u64.to_le_bytes());
     wait_p[24..32].copy_from_slice(&cb_ptr.to_le_bytes());
@@ -9348,6 +9418,34 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(u64::MAX));
     assert_eq!(os.kernel_read_u64(1, 0x20), Some(51));
     assert_eq!(os.kernel_read_u64(1, 0x30), Some(u64::MAX));
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // Race a second queued advance, this time after the polling read.
+    ctrl_top[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&32u32.to_le_bytes());
+    wait_future[8..16].copy_from_slice(&14u64.to_le_bytes());
+    wait_future[16..24].copy_from_slice(&15u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut wait_future,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
+    assert_eq!(os.kernel_write(0, 1, 0, &14u64.to_le_bytes()), status::OK);
+    assert!(matches!(os.last_advance, Some(11 | 51)));
+    os.last_advance = None;
+    os.race = Some(16);
+    assert_eq!(
+        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        1
+    );
+    assert_eq!(os.kernel_read_u64(1, 0), Some(16));
+    assert_eq!(os.last_advance, None);
     assert!(!node.classes.has_semsurf_waiters());
 
     // Unregistering an already-fired waiter must return OBJECT_NOT_FOUND (0x57).
@@ -9590,31 +9688,40 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         status::PROTECTION_FAULT.0
     );
 
-    // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
-    // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)
-    // succeeds on GA102 with exact REA'd memmgrChooseKindZ_TU102 PTE kind 0x03 (Z24S8).
-    let mut depth_bad = [0u8; 0xb8];
-    depth_bad[0..4].copy_from_slice(&uclient.to_le_bytes());
-    depth_bad[4..8].copy_from_slice(&0x101u32.to_le_bytes());
-    depth_bad[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
-    depth_bad[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
-    depth_bad[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
-    depth_bad[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
-    depth_bad[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
-    depth_bad[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
+    // NVOS32_TYPE_DEPTH (kind=1): a plain request with attr=0 (DEPTH_UNKNOWN, ZS_PACKING_Z24S8)
+    // gets `memmgrChooseKindZ_TU102` kind 0x05 (Z24S8), and GNOME Shell's 4K depth buffer
+    // (attr=0x000a2004, DEPTH_32 + ZS_PACKING_S8Z24) its S8Z24 kinds.
+    let mut depth_plain = [0u8; 0xb8];
+    depth_plain[0..4].copy_from_slice(&uclient.to_le_bytes());
+    depth_plain[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    depth_plain[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
+    depth_plain[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+    depth_plain[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
+    depth_plain[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+    depth_plain[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
+    depth_plain[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
     exec(
         &mut node,
         &mut os,
         &mut engine,
         user,
         escape::RM_VID_HEAP_CONTROL,
-        &mut depth_bad,
+        &mut depth_plain,
         &mut [],
         &mut writes,
     );
     assert_eq!(
-        u32::from_le_bytes(depth_bad[20..24].try_into().unwrap()),
-        status::INVALID_ARGUMENT.0
+        u32::from_le_bytes(depth_plain[20..24].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x3c..0x40].try_into().unwrap()),
+        0x05
+    );
+    // depth, compression, layout and packing come back as sent
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x38..0x3c].try_into().unwrap()) & 0x007f_ffff,
+        0
     );
 
     let mut depth_ok = [0u8; 0xb8];
@@ -9757,6 +9864,8 @@ fn semsurf_32bit_max_submitted_stride() {
     struct BufOs {
         next_tok: u64,
         buf: [u8; 4096],
+        last_advance: Option<u64>,
+        race: Option<u64>,
     }
     impl OsMemory for BufOs {
         fn alloc_pages(
@@ -9854,6 +9963,50 @@ fn semsurf_32bit_max_submitted_stride() {
                 .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
                 .ok_or(status::INVALID_ARGUMENT)
         }
+        fn semsurf_written(&mut self, _: u32, _: u32, _: u64, value: u64) {
+            self.last_advance = Some(value);
+        }
+        fn check_atomic_backing(&self, _: u32, _: OsToken, _: u64, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            off: u64,
+            old: u64,
+            new: u64,
+        ) -> Result<u64, NvStatus> {
+            let seen = self.kernel_read_u64_status(gpu, pages, off)?;
+            if old == seen {
+                assert_eq!(
+                    self.kernel_write(gpu, pages, off, &new.to_le_bytes()),
+                    status::OK
+                );
+            }
+            Ok(seen)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            off: u64,
+            old: u32,
+            new: u32,
+        ) -> Result<u32, NvStatus> {
+            if let Some(later) = self.race.take() {
+                self.buf[0x58..0x60].copy_from_slice(&later.to_le_bytes());
+                self.buf[0x40..0x44].copy_from_slice(&(later as u32).to_le_bytes());
+            }
+            let seen = self.kernel_read_u32_status(gpu, pages, off)?;
+            if old == seen {
+                assert_eq!(
+                    self.kernel_write(gpu, pages, off, &new.to_le_bytes()),
+                    status::OK
+                );
+            }
+            Ok(seen)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             let off = offset as usize;
             if off + bytes.len() <= self.buf.len() {
@@ -9871,6 +10024,8 @@ fn semsurf_32bit_max_submitted_stride() {
     let mut os = BufOs {
         next_tok: 0,
         buf: [0u8; 4096],
+        last_advance: None,
+        race: None,
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -10039,6 +10194,23 @@ fn semsurf_32bit_max_submitted_stride() {
         0xdead_beef
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
+    assert_eq!(os.last_advance.take(), Some(0x1_0000_0009));
+
+    wp[16..24].copy_from_slice(&0x1_0000_000au64.to_le_bytes());
+    os.race = Some(0x1_0000_000c);
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut wp,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
+    assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_000c));
+    assert_eq!(os.last_advance, None);
+    assert_eq!(os.kernel_read_u64(1, 0x40), Some(0xdead_beef_0000_000c));
 }
 
 #[test]
@@ -10150,7 +10322,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     struct BusyOs {
         next_tok: u64,
         buf: [u8; 4096],
-        busy_read: bool,
+        read_error: Option<NvStatus>,
         busy_write: bool,
     }
     impl OsMemory for BusyOs {
@@ -10219,8 +10391,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             _: OsToken,
             offset: u64,
         ) -> Result<u64, NvStatus> {
-            if self.busy_read {
-                return Err(status::BUSY_RETRY);
+            if let Some(st) = self.read_error {
+                return Err(st);
             }
             if (offset & 7) != 0 {
                 return Err(status::INVALID_ARGUMENT);
@@ -10237,8 +10409,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             _: OsToken,
             offset: u64,
         ) -> Result<u32, NvStatus> {
-            if self.busy_read {
-                return Err(status::BUSY_RETRY);
+            if let Some(st) = self.read_error {
+                return Err(st);
             }
             if (offset & 3) != 0 {
                 return Err(status::INVALID_ARGUMENT);
@@ -10273,7 +10445,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     let mut os = BusyOs {
         next_tok: 0,
         buf: [0u8; 4096],
-        busy_read: false,
+        read_error: None,
         busy_write: false,
     };
     let mut engine = NoEngine;
@@ -10418,9 +10590,18 @@ fn check_semsurf_busy_retry(monitored: bool) {
         return;
     }
 
+    os.read_error = Some(status::NO_MEMORY);
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    crate::rmapi::gpu::set_semsurf_keep(true);
+    let read = node.classes.read_semsurf_value(&rec, 0, &mut os);
+    crate::rmapi::gpu::set_semsurf_keep(false);
+    assert_eq!(read, Err(status::NO_MEMORY));
     // Busy read on 32-bit `maxSubmitted` preserves `BUSY_RETRY` in `write_semsurf_value`,
     // `read_semsurf_value`, and RM control `0x00da_0004` (not flattened to `INVALID_STATE`).
-    os.busy_read = true;
+    os.read_error = Some(status::BUSY_RETRY);
     assert_eq!(
         node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
         Err(status::BUSY_RETRY)
@@ -10455,7 +10636,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     assert!(node.classes.has_semsurf_waiters());
 
     // Busy write also preserves `BUSY_RETRY`.
-    os.busy_read = false;
+    os.read_error = None;
     os.busy_write = true;
     assert_eq!(
         node.classes.write_semsurf_value(&rec, 0, 5, &mut os),
@@ -14121,6 +14302,7 @@ mod pr10_tests {
         user_maps: Vec<(OsToken, u32)>,
         user_unmaps: Vec<(OsToken, u64)>,
         fail_retain_shared: bool,
+        stock_surface_replies: bool,
         fail_user_map: bool,
         fail_match_offset: bool,
         fail_add_context: bool,
@@ -14132,6 +14314,9 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn stock_surface_replies(&self) -> bool {
+            self.stock_surface_replies
+        }
         fn alloc_pages(
             &mut self,
             _: u32,
@@ -14283,6 +14468,7 @@ mod pr10_tests {
         last_touched_ptes: bool,
         clear_unconfirmed_on_unmap: bool,
         reject_compressible_scrub: bool,
+        scrub_live: bool,
         fail_all_scrub: bool,
         space_active: bool,
         allow_channel_alloc: bool,
@@ -14312,6 +14498,12 @@ mod pr10_tests {
     impl Engine for TestEngine {
         fn present(&self, _: u32) -> bool {
             self.space_active
+        }
+        fn video_scrub_active(&mut self, _: u32) -> bool {
+            self.scrub_live
+        }
+        fn video_scrub_sample(&mut self, _: u32) -> Option<u32> {
+            self.scrub_live.then_some(1)
         }
         fn kernel_ids(&mut self, _: u32) -> KernelIds {
             KernelIds {
@@ -15325,6 +15517,66 @@ mod pr10_tests {
             .classes
             .find_dma_map(cl, VIRT, compute, fixed_va)
             .is_some());
+    }
+
+    /// NVIDIA's own driver looks up both names of a map request before anything else (rs_server.c `serverInterMap`)
+    /// and answers OBJECT_NOT_FOUND. A number without an object must not reserve an address here either: an object
+    /// that gets this number later would go without giving the address back.
+    #[test]
+    fn a_map_through_a_number_without_an_object_reserves_nothing() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1081)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(81, false, 1);
+        let (mut os, mut eng) = (TestOs::default(), TestEngine::active());
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vid = [0u8; memory::PARAMS];
+        vid[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev,
+            0x4001,
+            memory::CLASS_VIDEO,
+            &mut vid,
+        );
+        assert_eq!(st, 0);
+        let mut top = [0u8; 0x40];
+        for (at, name) in [(0, cl), (4, dev), (8, 0x7001), (12, 0x4001)] {
+            top[at..at + 4].copy_from_slice(&u32::to_le_bytes(name));
+        }
+        let early = run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut top, &mut []);
+
+        let mut virt = [0u8; 24];
+        virt[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node, &mut os, &mut eng, who, cl, dev, 0x7001, 0x70, &mut virt,
+        );
+        assert_eq!(st, 0);
+        let mut free = [0u8; 16];
+        for (at, name) in [(0, cl), (4, dev), (8, 0x7001)] {
+            free[at..at + 4].copy_from_slice(&u32::to_le_bytes(name));
+        }
+        let gone = run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_FREE,
+            &mut free,
+            &mut [],
+        );
+        assert_eq!(gone, 0);
+        let left: Vec<_> = node.classes.memory.dma_mappings.iter().flatten().collect();
+        assert!(left.is_empty(), "reserved after the free: {left:x?}");
+        assert_eq!(early, status::OBJECT_NOT_FOUND.0);
     }
 
     #[test]
@@ -17028,6 +17280,164 @@ mod pr10_tests {
             alloc_va >= first_dyn_va + 0x1_0000,
             "GPU 1 dynamic VA {alloc_va:#x} must not overlap GPU 1 default-space alias reservation"
         );
+    }
+
+    #[test]
+    fn w4b_clean_video_kinds() {
+        // Depth, Z format, packing and the original uncompressed kind.
+        let formats = [
+            (1u32, 0u32, 0u32, 2u32),
+            (3, 0, 7, 1),
+            (5, 0, 1, 3),
+            (5, 0, 3, 5),
+            (5, 1, 2, 6),
+            (6, 1, 5, 4),
+        ];
+        for boot in [0x1b20_00a1, 0x1b30_00a1, 0x1760_00a1] {
+            for ty in [0u32, 1, 2, 8, 16] {
+                let mut node = Box::new(Node::new());
+                let mut gpu = ga106(0, 0x1082);
+                gpu.facts.as_mut().unwrap().boot0 = boot;
+                node.gpus.add(gpu).unwrap();
+                node.gpu_open(0).unwrap();
+                let who = caller(82, false, 1);
+                let mut os = TestOs::default();
+                let mut eng = TestEngine::active();
+                let cl = root(&mut node, &who);
+                let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+                assert_eq!(st, 0);
+                assert!(node.classes.memory.arm_scrub(0x1082));
+                assert!(node.classes.memory.note_heap_zeroed(0x1082));
+                eng.scrub_live = true;
+                eng.scrub_kinds.clear();
+                let mut handle = 0x5000u32;
+                for stock in [false, true] {
+                    os.stock_surface_replies = stock;
+                    for compr in 0..4u32 {
+                        for (depth, zf, pack, old) in formats {
+                            handle += 1;
+                            let attr = 0x0102_0000 | compr << 12 | zf << 18 | pack << 19 | depth;
+                            let mut p = [0u8; memory::PARAMS];
+                            p[..4].copy_from_slice(&1u32.to_le_bytes());
+                            p[4..8].copy_from_slice(&ty.to_le_bytes());
+                            p[24..28].copy_from_slice(&attr.to_le_bytes());
+                            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+                            let rc = alloc_with(
+                                &mut node,
+                                &mut os,
+                                &mut eng,
+                                who,
+                                cl,
+                                dev,
+                                handle,
+                                memory::CLASS_VIDEO,
+                                &mut p,
+                            );
+                            let case = std::format!(
+                                "boot {boot:x} stock {stock} type {ty} compr {compr} attr {attr:x}"
+                            );
+                            let obj = node.classes.memory.find(cl, handle);
+                            if compr == 1 {
+                                assert_eq!(rc, status::NOT_SUPPORTED.0, "{case}");
+                                assert!(obj.is_none(), "{case}");
+                                continue;
+                            }
+                            assert_eq!(rc, 0, "{case}");
+                            let want = if matches!(ty, 1 | 16) && (!stock || boot == 0x1760_00a1) {
+                                old
+                            } else {
+                                6
+                            };
+                            assert_eq!(word(&p, 32), want, "{case}");
+                            assert_eq!(word(&p, 24) & 0x3000, 0, "{case}");
+                            let Backing::Video { pte_kind, .. } = obj.unwrap().backing else {
+                                panic!("{case}");
+                            };
+                            assert_eq!(u32::from(pte_kind), want, "{case}");
+                        }
+                    }
+                    assert!(
+                        eng.scrub_kinds.is_empty(),
+                        "clean frames were scrubbed again"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w4b_gb202_gb203_allocation_kinds() {
+        for (boot, stock) in [
+            (0x1b20_00a1, true),
+            (0x1b30_00a1, true),
+            (0x1760_00a1, true),
+            (0x1b20_00a1, false),
+            (0x1b30_00a1, false),
+        ] {
+            let gb = stock && boot != 0x1760_00a1;
+            let mut node = Box::new(Node::new());
+            let mut gpu = ga106(0, 0x1082);
+            gpu.facts.as_mut().unwrap().boot0 = boot;
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            let who = caller(82, false, 1);
+            let mut os = TestOs {
+                stock_surface_replies: stock,
+                ..TestOs::default()
+            };
+            let mut eng = TestEngine::active();
+            let cl = root(&mut node, &who);
+            let mut dev_p = device_block(cl);
+            dev_p[48] = 0; // Default VA space for CLASS_VIRTUAL with hVASpace=0.
+            let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+            assert_eq!(st, 0);
+            let cases = [
+                (memory::CLASS_VIDEO, 1u32, 0x010a_0004u32, false, 3, 6),
+                (memory::CLASS_VIDEO, 16, 0x0102_2001, false, 10, 8),
+                (memory::CLASS_VIDEO, 1, 0x010a_2004, true, 3, 6),
+                (memory::CLASS_SYSTEM, 1, 0x423a_0002, false, 1, 6),
+                (memory::CLASS_SYSTEM, 0, 0x4200_0000, false, 0, 6),
+                (memory::CLASS_VIRTUAL, 1, 0x010a_2004, false, 12, 8),
+                (memory::CLASS_VIDEO, 0, 0x0100_3000, false, 9, 9),
+            ];
+            for (handle, (class, ty, attr, fallback, old, new)) in (0x4070u32..).zip(cases) {
+                let mut p = [0u8; memory::PARAMS];
+                p[0..4].copy_from_slice(&1u32.to_le_bytes());
+                p[4..8].copy_from_slice(&ty.to_le_bytes());
+                if class == memory::CLASS_VIRTUAL {
+                    p[8..12].copy_from_slice(&memory::FLAG_VIRTUAL.to_le_bytes());
+                }
+                p[24..28].copy_from_slice(&attr.to_le_bytes());
+                p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+                eng.reject_compressible_scrub = fallback;
+                eng.scrub_kinds.clear();
+                let rc = alloc_with(
+                    &mut node, &mut os, &mut eng, who, cl, dev, handle, class, &mut p,
+                );
+                assert_eq!(rc, 0, "boot {boot:x} class {class:x} attr {attr:x}");
+                let want = if gb { new } else { old };
+                assert_eq!(
+                    word(&p, 32),
+                    want,
+                    "boot {boot:x} class {class:x} attr {attr:x}"
+                );
+                let obj = node.classes.memory.find(cl, handle).unwrap();
+                let stored = match obj.backing {
+                    Backing::System { pte_kind, .. }
+                    | Backing::Video { pte_kind, .. }
+                    | Backing::Virtual { pte_kind, .. } => pte_kind,
+                    _ => panic!("unexpected backing"),
+                };
+                assert_eq!(u32::from(stored), want);
+                if class == memory::CLASS_VIDEO {
+                    assert_eq!(eng.scrub_kinds.last().unwrap().3, stored);
+                    if fallback {
+                        assert_eq!(eng.scrub_kinds[0].3, if gb { 8 } else { 12 });
+                        assert_eq!(word(&p, 24) & 0x3000, 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -25323,4 +25733,46 @@ fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
         ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
         0x19
     );
+}
+
+/// `GET_GPU_FABRIC_PROBE_INFO` on a GPU without fabric probe stores only `state` = UNSUPPORTED (0) and leaves every
+/// other byte of the caller's block, at the 580 size (56 B) and the 615/620/621 one (320 B), under both interfaces
+/// (580.178.04 `subdevice_ctrl_gpu_kernel.c:3312-3316`, 620.85.02 `subdevice_ctrl_gpu_kernel.c:3291-3295`).
+#[test]
+fn fabric_probe_info_writes_only_the_state() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    for (abi, size) in [
+        (None, 56),
+        (None, 320),
+        (Some(crate::rmapi::abi::Abi::Gmc), 320),
+    ] {
+        let mut params = std::vec![0xa5u8; size];
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdev.to_le_bytes());
+        req[8..12].copy_from_slice(&CMD_GPU_GET_FABRIC_PROBE_STATE.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        crate::rmapi::abi::set_thread_override(abi);
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!((rc, word(&top, 28)), (0, 0), "{abi:?} {size}");
+        let mut expected = std::vec![0xa5u8; size];
+        expected[0] = 0;
+        assert_eq!(params, expected, "{abi:?} {size}");
+    }
 }

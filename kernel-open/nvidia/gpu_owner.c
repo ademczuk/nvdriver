@@ -741,6 +741,12 @@ static bool unpriv_profiling = true;
 module_param(unpriv_profiling, bool, 0444);
 MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
 bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
+/* Read again for every request, so it can be changed while the driver runs. nvidia-modeset asks here too. */
+static bool stock_surface_replies;
+module_param(stock_surface_replies, bool, 0644);
+MODULE_PARM_DESC(stock_surface_replies, "Opt-in: on GB202 and GB203 answer the surface alignment and the memory kinds as NVIDIA's 580 does (default: 0)");
+bool nv_rs_stock_surface_replies(void) { return READ_ONCE(stock_surface_replies); }
+EXPORT_SYMBOL(nv_rs_stock_surface_replies);
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {

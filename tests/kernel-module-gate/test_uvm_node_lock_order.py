@@ -347,7 +347,7 @@ class TestNodeLockOrder(unittest.TestCase):
         closed = re.search(r"\bif\s+closed\s*\{", stop[close.end():])
         self.assertIsNotNone(closed, "stop() must check that IRQ teardown succeeded")
         cleanup = block_body(stop, close.end() + closed.end())
-        masks = ("vblank_pending", "hotplug_plug_pending", "hotplug_unplug_pending")
+        masks = ("vblank_pending", "hotplug_pending")
         missing = [mask for mask in masks if not re.search(
             rf"\be\.{mask}\s*\.store\(\s*0\s*,\s*Ordering::\w+\s*\)\s*;", cleanup
         )]
@@ -416,6 +416,10 @@ class TestNodeLockOrder(unittest.TestCase):
             [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
+
+    def test_all_blocking_rmapi_acquisitions_use_counted_helpers(self):
+        waits = re.findall(r"\b(mutex_lock\w*)\s*\(\s*&nv_rs_rmapi_lock\s*[,)]", self.rmapi)
+        self.assertEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)

@@ -6,8 +6,9 @@
 //! mapping of pages, page-table memory, BAR1 mappings, the cache flush registers) is
 //! answered NOT_SUPPORTED or is a no-op here; each method says which.
 //!
-//! The provider holds no state. Allocations are records the C side keeps (bounded in total
-//! pages) and names by a token; every call runs with the node mutex held.
+//! The C side keeps allocation records, bounds the total pages and names each record by token.
+//! Calls run with the node mutex held. The scoped ioctl provider hands pending work back to C
+//! for preparation or final release outside that mutex.
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
+    fn nv_rs_stock_surface_replies() -> bool;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -33,6 +35,17 @@ unsafe extern "C" {
         token: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_rmapi_take_prepared_pages(
+        pending: *mut c_void,
+        count: u64,
+        page: u64,
+        contiguous: bool,
+        cache: u32,
+        token: *mut u64,
+    ) -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_rmapi_free_pages_deferred(token: u64, pending: *mut c_void);
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_release_retained(token: u64);
     fn nv_rs_rmapi_os_abandon_pages(token: u64);
@@ -188,6 +201,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_wc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
@@ -303,8 +317,49 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Backing request captured at the OS allocation boundary.
+#[derive(Default)]
+#[repr(C)]
+pub struct SysmemPlan {
+    pub count: u64,
+    pub page: u64,
+    pub cache: u32,
+    pub contiguous: bool,
+}
+
+// C ABI: struct nv_rs_rmapi_sysmem_plan in rmapi_node.c.
+const _: () = {
+    assert!(core::mem::size_of::<SysmemPlan>() == 24);
+    assert!(core::mem::offset_of!(SysmemPlan, count) == 0);
+    assert!(core::mem::offset_of!(SysmemPlan, page) == 8);
+    assert!(core::mem::offset_of!(SysmemPlan, cache) == 16);
+    assert!(core::mem::offset_of!(SysmemPlan, contiguous) == 20);
+};
+
+#[cfg(not(any(test, feature = "host")))]
+pub struct IoctlPending(*mut c_void);
+
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
-pub struct KernelOs;
+pub enum KernelOsProvider<'a> {
+    KernelOs,
+    Preview(&'a mut SysmemPlan),
+    #[cfg(not(any(test, feature = "host")))]
+    Ioctl(IoctlPending),
+}
+
+pub use KernelOsProvider::KernelOs;
+
+impl KernelOsProvider<'_> {
+    /// # Safety
+    /// `pending` is null or points to a live, exclusively borrowed C ioctl scope.
+    pub unsafe fn for_ioctl(_pending: *mut c_void) -> Self {
+        #[cfg(not(any(test, feature = "host")))]
+        if !_pending.is_null() {
+            return Self::Ioctl(IoctlPending(_pending));
+        }
+        KernelOs
+    }
+}
 
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.
@@ -468,17 +523,36 @@ fn map_video_dynamic_user(
     }
 }
 
-impl OsMemory for KernelOs {
+impl OsMemory for KernelOsProvider<'_> {
+    fn system_alloc_preview(&self) -> bool {
+        matches!(self, Self::Preview(_))
+    }
+
+    #[cfg(not(any(test, feature = "host", nv_rs_edu_guest)))]
+    fn semsurf_written(&mut self, gpu: u32, id: u32, index: u64, value: u64) {
+        unsafe { crate::gsp_route::nv_rs_wake_written(gpu, id, index, value) };
+    }
+
+    #[cfg(not(any(test, feature = "host", nv_rs_edu_guest)))]
+    fn semsurf_released(&mut self, id: u32) {
+        unsafe extern "C" {
+            fn nv_rs_wake_forget(id: u32);
+        }
+        unsafe { nv_rs_wake_forget(id) };
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
     }
 
-    /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
-    /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
-    /// On x86 an allocation of cache type 1 (uncached) or 2 (write-combined) gets an uncached
-    /// kernel mapping (`nv_rs_sysmem_make_uncached`) and user mappings of its type; elsewhere,
-    /// or when that change fails and is undone, it stays cached.
+    /// Zeroed kernel backing in 4 KiB pages. Other granules return NOT_SUPPORTED.
+    /// A request past the node's page budget returns NO_MEMORY (0x51).
+    /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
+    /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
+    /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`
+    /// when PAT is unavailable), with user mappings of its type; elsewhere, or when that change
+    /// fails and is undone, it stays cached.
     fn alloc_pages(
         &mut self,
         _gpu: u32,
@@ -488,8 +562,26 @@ impl OsMemory for KernelOs {
         cache: u32,
         _node: i32,
     ) -> Result<OsToken, NvStatus> {
+        if let Self::Preview(plan) = self {
+            **plan = SysmemPlan {
+                count,
+                page,
+                cache,
+                contiguous,
+            };
+            return Err(status::NOT_SUPPORTED);
+        }
         let mut token = 0u64;
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        #[cfg(not(any(test, feature = "host")))]
+        if let Self::Ioctl(pending) = self {
+            return match unsafe {
+                nv_rs_rmapi_take_prepared_pages(pending.0, count, page, contiguous, cache, &mut token)
+            } {
+                0 => Ok(token),
+                error => Err(NvStatus(error)),
+            };
+        }
         match unsafe { nv_rs_rmapi_os_alloc_pages(count, page, contiguous, cache, &mut token) } {
             0 => Ok(token),
             error => Err(NvStatus(error)),
@@ -499,6 +591,11 @@ impl OsMemory for KernelOs {
     /// allocation keeps the record, and user mappings keep their pages, until they go.
     fn free_pages(&mut self, _gpu: u32, pages: OsToken, _: u64, _: bool, _: u32) {
         // SAFETY: tokens are looked up, not dereferenced; node mutex held.
+        #[cfg(not(any(test, feature = "host")))]
+        if let Self::Ioctl(pending) = self {
+            unsafe { nv_rs_rmapi_free_pages_deferred(pages, pending.0) };
+            return;
+        }
         unsafe { nv_rs_rmapi_os_free_pages(pages) }
     }
     /// One DMA-coherent range (`dma_alloc_coherent`), mapped to userspace with `dma_mmap_coherent`: GSP-RM's
@@ -609,9 +706,17 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
+    /// The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
+            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                |reg| g.mem.regs.try_rd(reg).ok(),
+                || now_ns() >= deadline,
+            );
+        }
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
@@ -623,6 +728,10 @@ impl OsMemory for KernelOs {
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         // SAFETY: plain value; the C helper looks the pid up under RCU.
         unsafe { nv_rs_rmapi_os_ns_pid(pid) }
+    }
+    fn stock_surface_replies(&self) -> bool {
+        // SAFETY: reads one module parameter.
+        unsafe { nv_rs_stock_surface_replies() }
     }
     fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
         let mut token = 0u64;
@@ -2029,16 +2138,21 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
 }
 
 /// The `struct page *` array of one allocation in `rmapi_node.c`, whose kernel mapping
-/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wb` change.
+/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wc` / `nv_rs_rmapi_os_pages_wb` change.
 struct OsPages {
     pages: *mut c_void,
     count: u64,
+    wc: bool,
 }
 
 impl SysmemPageAttrs for OsPages {
     fn set_uncached(&mut self) -> bool {
         // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
-        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        if self.wc {
+            unsafe { nv_rs_rmapi_os_pages_wc(self.pages, self.count) }
+        } else {
+            unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        }
     }
     fn set_write_back(&mut self) -> bool {
         // SAFETY: as in `set_uncached`.
@@ -2046,16 +2160,28 @@ impl SysmemPageAttrs for OsPages {
     }
 }
 
-/// Makes the kernel mapping of a new allocation that is not cached uncached
-/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
-/// -1 the pages could not be restored and the caller leaks them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
-    match sysmem_make_uncached(&mut OsPages { pages, count }) {
+fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
+    match sysmem_make_uncached(&mut OsPages { pages, count, wc }) {
         SysmemUncached::Uncached => 0,
         SysmemUncached::Cached => 1,
         SysmemUncached::Leak => -1,
     }
+}
+
+/// Makes the kernel mapping of a new allocation that is not cached uncached (`UC-`)
+/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, false)
+}
+
+/// Makes the kernel mapping of a new write-combined allocation write-combined (`WC`)
+/// (`sysmem_make_uncached`): 0 write-combined, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_wc(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, true)
 }
 
 /// Before an allocation's pages go back to the pool or the page allocator
@@ -2066,7 +2192,14 @@ pub unsafe extern "C" fn nv_rs_sysmem_may_release(
     count: u64,
     kernel_uc: bool,
 ) -> bool {
-    sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
+    sysmem_may_release(
+        kernel_uc,
+        &mut OsPages {
+            pages,
+            count,
+            wc: false,
+        },
+    )
 }
 
 /// The bytes of the range `[start, end)` being pinned for class 0x71 inside the user area `[vm_start, vm_end)`
@@ -2425,6 +2558,54 @@ mod tests {
             nv_rs_alloc_reg_release_storage();
             assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
             assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
+        }
+    }
+
+    #[test]
+    fn ffi_sysmem_make_wc_and_uc_dispatch_and_rollback() {
+        unsafe extern "C" {
+            fn nv_rs_test_os_pages_reset(uc_ok: bool, wc_ok: bool, wb_ok: bool);
+            fn nv_rs_test_os_pages_counts(uc: *mut u32, wc: *mut u32, wb: *mut u32);
+        }
+        let dummy = 0x1000usize as *mut c_void;
+        let counts = || {
+            let (mut uc, mut wc, mut wb) = (0u32, 0u32, 0u32);
+            unsafe { nv_rs_test_os_pages_counts(&mut uc, &mut wc, &mut wb) };
+            (uc, wc, wb)
+        };
+
+        unsafe {
+            // WC success dispatches exclusively to os_pages_wc, never os_pages_uc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert_eq!(counts(), (0, 1, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // UC success dispatches exclusively to os_pages_uc, never os_pages_wc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_uncached(dummy, 32), 0);
+            assert_eq!(counts(), (1, 0, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (1, 0, 1));
+
+            // Failed WC conversion rolls back via os_pages_wb and falls back to WB (1).
+            nv_rs_test_os_pages_reset(true, false, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 1);
+            assert_eq!(counts(), (0, 1, 1));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, false));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WC conversion + failed WB rollback signals leak (-1).
+            nv_rs_test_os_pages_reset(true, false, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), -1);
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WB restoration on release signals leak (false).
+            nv_rs_test_os_pages_reset(true, true, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert!(!nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
         }
     }
 }

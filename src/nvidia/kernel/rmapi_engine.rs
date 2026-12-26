@@ -13421,6 +13421,16 @@ impl Engine for LiveEnginePool {
         let _ = (gpu, offset, bytes);
     }
 
+    fn video_scrub_channel(&mut self, gpu: u32) -> u64 {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::gsp_route::scrub_channel(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            0
+        }
+    }
+
     fn video_scrub_active(&mut self, gpu: u32) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         {

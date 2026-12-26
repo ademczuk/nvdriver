@@ -833,6 +833,16 @@ EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
+
+/* Firmware posts through this event. The separate display IRQ slot consumes
+ * the masks. Keep this callback in the RM module in case an RM free fails. */
+void nv_rs_modeset_hotplug_rm_callback(void *arg, void *event_data, u32 event,
+				     u32 data, u32 status);
+void nv_rs_modeset_hotplug_rm_callback(void *arg, void *event_data, u32 event,
+				     u32 data, u32 status)
+{
+}
+EXPORT_SYMBOL_GPL(nv_rs_modeset_hotplug_rm_callback);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_vram_free);
@@ -842,6 +852,8 @@ EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
+EXPORT_SYMBOL(nv_rs_rmapi_set_semsurf_keep);
+EXPORT_SYMBOL(nv_rs_rmapi_semsurf_keep);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);

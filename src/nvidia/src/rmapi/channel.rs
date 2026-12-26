@@ -672,6 +672,11 @@ pub trait Engine {
     /// Pre-GSP chips stay on this no-op, and their alloc path still zeroes synchronously.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// Identity of the channel owning the sampled scrub sequence.
+    fn video_scrub_channel(&mut self, _gpu: u32) -> u64 {
+        0
+    }
+
     /// True when frees of `gpu` must be marked SCRUBBING instead of zeroed at the next alloc.
     fn video_scrub_active(&mut self, _gpu: u32) -> bool {
         false

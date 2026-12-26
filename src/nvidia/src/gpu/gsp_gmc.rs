@@ -2388,7 +2388,16 @@ pub mod rm_layout {
 /// 0, 2 and 3 (`_kgspInitGpuProperties`), and the client heap chosen as the 580 path
 /// chooses it (the largest unprotected region less its reserved part). `None`: no usable region.
 pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::StaticInfo> {
+    static_info_for_ga10x_with_console(s, 0)
+}
+
+/// Decode the heap using the console reservation sent with GSP_INIT.
+pub fn static_info_for_ga10x_with_console(
+    s: &StaticInfo,
+    console_mem_size: u64,
+) -> Option<crate::gpu::ga10x_gsp::StaticInfo> {
     let mut out = crate::gpu::ga10x_gsp::StaticInfo {
+        console_mem_size,
         fb_length: s.fb_length,
         bar1_pde: s.bar1_pde_base,
         bar2_pde: s.bar2_pde_base,
@@ -2413,28 +2422,9 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         out.uuid = Some(u);
     }
     let mut best = 0u64;
-    for r in s
-        .fb_regions
-        .iter()
-        .take((s.num_fb_regions as usize).min(FB_REGION_MAX))
-    {
-        if r.protected || r.limit <= r.base {
-            continue;
-        }
-        // limit > base here; a region of the whole 64-bit space (len 2^64) is not a heap candidate
-        let Some(len) = (r.limit - r.base).checked_add(1) else {
-            continue;
-        };
-        if len > r.reserved && len - r.reserved > best {
-            best = len - r.reserved;
-            out.heap_base = r.base;
-            out.heap_limit = r.limit - r.reserved;
-        }
-    }
-    if best == 0 {
-        return None;
-    }
     let regions = &s.fb_regions[..(s.num_fb_regions as usize).min(FB_REGION_MAX)];
-    out.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(regions).unwrap_or_default();
-    Some(out)
+    for r in regions {
+        out.add_fb_region(r.base, r.limit, r.reserved, r.protected, &mut best)?;
+    }
+    (best != 0).then_some(out)
 }

@@ -8,6 +8,7 @@
 //!
 //! All entry points run under the RM API node's lock.
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
@@ -119,6 +120,8 @@ struct Chan {
     own_mthd_size: u32,
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
+    /// The root of the space it is mapped in, 0 = in none (or that space's tables are gone).
+    flcn_ctx_root: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
@@ -1133,6 +1136,8 @@ pub(crate) fn ensure_device_vas_kernel_side(
 
 /// Frees the tables of the kernel-managed space with root `root` (`free_tree`).
 fn free_space(g: &mut Ga10xGpu, root: u64) {
+    // The root has retired (or the session ended). Never replay a store into recycled tables.
+    g.mem.forget_leaf_restore(root);
     let level = if g.mem.v3 { 4 } else { 3 };
     free_tree(g, root, level);
 }
@@ -1209,6 +1214,21 @@ pub(crate) fn vas_dup(
 
 #[inline(never)]
 fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    // A channel group can outlive the space its context buffers are mapped in, and a video channel too. They forget
+    // the space here: their own release would follow these tables when their pages already belong to someone else.
+    // The buffers stay with them.
+    let end = g.objs.tsg_end;
+    for t in &mut g.objs.tsg[..end] {
+        if t.ctx_map_root == root {
+            t.ctx_map_root = 0;
+        }
+    }
+    let end = g.objs.chan_end;
+    for c in &mut g.objs.chan[..end] {
+        if c.flcn_ctx_root == root {
+            c.flcn_ctx_root = 0;
+        }
+    }
     free_space(g, root);
     if space_id != 0 {
         let slot = g.objs.next_retired_vas;
@@ -1267,6 +1287,38 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// Publish context page-table writes before asking the GPU to discard translations.
+#[inline(never)]
+fn flush_context_tlb(g: &mut Ga10xGpu, root: u64) -> Result<(), i32> {
+    // Also after a failed flush: what the TLB forgets now, it cannot use any more. The callers give memory back only
+    // after `Ok`, when both were confirmed.
+    let (flushed, invalidated) = (g.fb_flush(), g.mem.tlb_invalidate(root));
+    let (what, err) = match (flushed, invalidated) {
+        (Ok(()), Ok(())) => return Ok(()),
+        (Err(err), _) => (b"context FB flush failed (root, errno)\0".as_slice(), err),
+        (_, Err(err)) => (
+            b"context TLB invalidate failed (root, errno)\0".as_slice(),
+            err,
+        ),
+    };
+    static NEXT_LOG_NS: AtomicU64 = AtomicU64::new(0);
+    let now = ga10x_gsp::now_ns();
+    let next = NEXT_LOG_NS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_LOG_NS
+            .compare_exchange(
+                next,
+                now.saturating_add(1_000_000_000),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        ga10x_gsp::error(g.pci, what, root, err as u64, 0, 0);
+    }
+    Err(err)
+}
+
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
@@ -1276,17 +1328,20 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 {
-            if let Some(root) = vas_root(g, c.client, c.vas) {
-                let mut off = 0u64;
-                while off < c.flcn_ctx_size {
-                    g.mem.unmap4k(root, c.flcn_ctx_va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(root);
+        let mut gone = true;
+        // Not through the handle of the space: it can be gone while a duplicate or a failed invalidate keeps the tables.
+        let root = c.flcn_ctx_root;
+        if root != 0 {
+            let mut off = 0u64;
+            while off < c.flcn_ctx_size {
+                g.mem.unmap4k(root, c.flcn_ctx_va + off);
+                off += 0x1000;
             }
+            gone = flush_context_tlb(g, root).is_ok();
         }
-        g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+        if gone {
+            g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+        }
     }
     let inst = c.inst;
     let old_client = c.client;
@@ -1303,6 +1358,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
+    c.flcn_ctx_root = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
     c.err = 0;
@@ -1325,10 +1381,12 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.shrink_chan_end();
     g.mem.free(inst, 0x1000);
 }
+/// `false`: the card did not confirm the invalidate. Its TLB may still know the buffers, so they
+/// must not go back to the pool: a few MiB less are better than a second owner.
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) -> bool {
     if root == 0 {
-        return;
+        return true;
     }
     let mut any = false;
     for k in 0..3 {
@@ -1338,15 +1396,9 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
             continue;
         }
         any = true;
-        let mut off = 0u64;
-        while off < len {
-            g.mem.unmap4k(root, va + off);
-            off += 0x1000;
-        }
+        g.mem.unmap4k_range_ctx(root, va, len);
     }
-    if any {
-        let _ = g.mem.tlb_invalidate(0);
-    }
+    !any || flush_context_tlb(g, 0).is_ok()
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
@@ -1361,10 +1413,8 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
-    }
-    if ctx_promoted {
+    let gone = unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
+    if ctx_promoted && gone {
         for k in 0..3 {
             if ctx[k] != 0 && ctx_size[k] != 0 {
                 g.mem.free(ctx[k], ctx_size[k]);
@@ -1699,13 +1749,13 @@ pub(crate) fn channel_alloc(
             (m, sz, m, implicit_tsg, eng)
         }
     };
-    let inst = match g.mem.alloc(0x1000, 0x1000) {
+    let inst = match g.mem.alloc_context(0x1000) {
         Some(a) => a,
         None => {
             if own_mthd != 0 {
                 g.sys.free(own_mthd, u64::from(mthd_size));
             }
-            return Err(ENOMEM);
+            return Ok(ST_NO_MEMORY);
         }
     };
     let e = |_| EINVAL;
@@ -1788,6 +1838,7 @@ pub(crate) fn channel_alloc(
         c.own_mthd = own_mthd;
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
         c.flcn_ctx_pa = 0;
+        c.flcn_ctx_root = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
         c.err = if err_pa != 0 && !err_vram {
@@ -1868,14 +1919,14 @@ pub(crate) struct GoldenTemps {
 /// VA space's tables and the temporary buffers. Without it the first client context GSP-RM builds faults
 /// (INJECTED_BUNDLE_ERROR through subcontext 0's empty PDB).
 #[inline(never)]
-fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
+fn golden(g: &mut Ga10xGpu) -> Result<bool, i32> {
     // an earlier attempt whose client free failed: that free again first. Until GSP-RM confirms it, nothing of that
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
         if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
             return if g.golden_done {
-                Ok(())
+                Ok(true)
             } else {
                 Err(ga10x_gsp::EBUSY)
             };
@@ -1893,9 +1944,15 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         golden_release(g, t);
     }
     if g.golden_done {
-        return Ok(());
+        return Ok(true);
     }
     let ctx = g.ctx_sizes();
+    // The first user GR object triggers this temporary channel. Admit its entire
+    // backing before allocating anything or asking the firmware to create it.
+    let bytes = fw::align_up(ctx[0], 0x1000) + fw::align_up(ctx[2], 0x1000) + 0x2000;
+    if !g.mem.admit_context(bytes) {
+        return Ok(false);
+    }
     let main = g.mem.alloc(ctx[0], 0x1000);
     let patch = g.mem.alloc(ctx[2], 0x1000);
     let inst = g.mem.alloc(0x1000, 0x1000);
@@ -1972,7 +2029,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
             g.golden_held = GoldenTemps { held: true, ..t };
         }
     }
-    r
+    r.map(|()| true)
 }
 
 /// Frees a golden attempt's temporaries: the VA space's tables and the buffers. Only once GSP-RM has no golden client.
@@ -2096,7 +2153,7 @@ fn golden_run(
             off += 0x1000;
         }
     }
-    g.mem.tlb_invalidate(0)?;
+    flush_context_tlb(g, 0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
         let l = channel_layout(g);
@@ -2209,13 +2266,8 @@ fn map_ctx_buf(
     priv_only: bool,
     read_only: bool,
 ) -> Result<(), i32> {
-    let mut off = 0u64;
-    while off < sz && pa != 0 {
-        g.mem
-            .map4k_flags(root, va + off, pa + off, sys, 0, priv_only, read_only)?;
-        off += 0x1000;
-    }
-    Ok(())
+    g.mem
+        .map4k_range_ctx(root, va, pa, sz, sys, priv_only, read_only)
 }
 
 /// A GR object (compute / 3D / 2D / I2M) under a channel: promotes the group's GR context buffers
@@ -2239,33 +2291,11 @@ pub(crate) fn gr_object_alloc(
     let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
-        let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        let ts = g
-            .objs
+        g.objs
             .tsg
             .iter()
             .position(|x| x.handle == 0)
-            .ok_or(ENOSPC)?;
-        let lt = &mut g.objs.tsg[ts];
-        lt.client = client;
-        lt.handle = implicit_tsg;
-        lt.implicit = true;
-        lt.privileged = g.objs.chan[c].privileged;
-        lt.engine = g.objs.chan[c].engine;
-        lt.vas = ch_vas;
-        lt.mthd = [0, 0];
-        lt.mthd_size = 0;
-        lt.ctx_promoted = false;
-        lt.ctx = [0; 3];
-        lt.ctx_size = [0; 3];
-        lt.ctx_map_root = 0;
-        lt.ctx_map_va = [0; 3];
-        lt.ctx_map_len = [0; 3];
-        lt.subctx = 0;
-        g.objs.note_tsg_used(ts);
-        g.objs.chan[c].tsg = implicit_tsg;
-        g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
-        ts
+            .ok_or(ENOSPC)?
     } else if g.objs.chan[c].internal_tsg_slot != 0 {
         let ts = (g.objs.chan[c].internal_tsg_slot - 1) as usize;
         if ts < MAX_TSG && g.objs.tsg[ts].handle != 0 && g.objs.tsg[ts].client == client {
@@ -2278,20 +2308,24 @@ pub(crate) fn gr_object_alloc(
     };
     // Ok also when the golden context is in place and only the cleanup of its attempt is pending
     if !g.golden_done || g.golden_held.held {
-        if let Err(e) = golden(g) {
-            ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
-            return Ok(if e == ENOMEM {
-                ST_NO_MEMORY
-            } else {
-                ST_INVALID_STATE
-            });
+        match golden(g) {
+            Ok(true) => {}
+            Ok(false) => return Ok(ST_NO_MEMORY),
+            Err(e) => {
+                ga10x_gsp::error(g.pci, b"golden context (error)\0", e as u64, 0, 0, 0);
+                return Ok(if e == ENOMEM {
+                    ST_NO_MEMORY
+                } else {
+                    ST_INVALID_STATE
+                });
+            }
         }
     }
-    if !g.objs.tsg[t].ctx_promoted {
+    if tsg_handle == 0 || !g.objs.tsg[t].ctx_promoted {
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
+            let Some(a) = g.mem.alloc_context(ctx[k]) else {
                 for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);
@@ -2388,9 +2422,10 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-                        for k in 0..3 {
-                            g.mem.free(pa[k], ctx[k]);
+                        if unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len) {
+                            for k in 0..3 {
+                                g.mem.free(pa[k], ctx[k]);
+                            }
                         }
                         return Err(err);
                     }
@@ -2453,13 +2488,30 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
+            if unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len) {
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
             }
             return st;
         }
         g.gr_global_init = true;
+        if tsg_handle == 0 {
+            let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
+            let lt = &mut g.objs.tsg[t];
+            lt.client = client;
+            lt.handle = implicit_tsg;
+            lt.implicit = true;
+            lt.privileged = g.objs.chan[c].privileged;
+            lt.engine = g.objs.chan[c].engine;
+            lt.vas = ch_vas;
+            lt.mthd = [0, 0];
+            lt.mthd_size = 0;
+            lt.subctx = 0;
+            g.objs.note_tsg_used(t);
+            g.objs.chan[c].tsg = implicit_tsg;
+            g.objs.chan[c].internal_tsg_slot = (t + 1) as u16;
+        }
         g.objs.tsg[t].ctx_promoted = true;
         g.objs.tsg[t].ctx = pa;
         g.objs.tsg[t].ctx_size = ctx;
@@ -2539,7 +2591,7 @@ pub(crate) fn media_object_alloc(
         if sz > FLCN_CTX_VA_STRIDE {
             return Ok(ST_OUT_OF_RANGE);
         }
-        let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+        let Some(pa) = g.mem.alloc_context(sz) else {
             return Ok(ST_NO_MEMORY);
         };
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
@@ -2574,7 +2626,6 @@ pub(crate) fn media_object_alloc(
                 }
                 off += 0x1000;
             }
-            let _ = g.mem.tlb_invalidate(vas_root);
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
@@ -2586,23 +2637,32 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
+        let ready = if vas_root != 0 {
+            flush_context_tlb(g, vas_root)
+        } else {
+            Ok(())
+        };
+        let st = ready.and_then(|()| g.rm_control(client, subdevice, 0x2080_012b, p));
         if st != Ok(0) {
+            let mut gone = true;
             if vas_root != 0 {
                 let mut off = 0u64;
                 while off < sz {
                     g.mem.unmap4k(vas_root, va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate(vas_root);
+                gone = flush_context_tlb(g, vas_root).is_ok();
             }
-            g.mem.free(pa, sz);
+            if gone {
+                g.mem.free(pa, sz);
+            }
             return st;
         }
         // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
         // because GSP-RM now holds the promoted context reference for the channel's lifetime.
         let ch = &mut g.objs.chan[c];
         ch.flcn_ctx_pa = pa;
+        ch.flcn_ctx_root = vas_root;
         ch.flcn_ctx_va = va;
         ch.flcn_ctx_size = sz;
     }
@@ -3848,5 +3908,698 @@ mod tests {
                 );
             });
         });
+    }
+
+    unsafe extern "C" {
+        fn fixture_vram(bytes: u64);
+        fn fixture_vram_tlb(works: bool);
+        fn fixture_vram_owed() -> u32;
+    }
+    const PROGRAM_A: u32 = 0xc1d0_00aa;
+    const PROGRAM_B: u32 = 0xc1d0_00bb;
+    const SPACE: u32 = 0x90f1_0001;
+    const GROUP: u32 = 0xa06c_0010;
+
+    /// `body` with a GPU whose kernel-side memory is plain memory: 256 pages, page tables of version 3 as an RTX 5090
+    /// has them, or of version 2. A `graphics_group` asks the firmware twice, and `body` makes `groups` of them.
+    fn with_vram(v3: bool, groups: usize, body: impl FnOnce(&mut Ga10xGpu)) {
+        use fw::function::{GSP_RM_ALLOC, GSP_RM_CONTROL};
+        with_vram_asked(v3, &[GSP_RM_CONTROL, GSP_RM_ALLOC].repeat(groups), body);
+    }
+
+    /// The same, and `body` asks the firmware for exactly `asked`, which agrees each time.
+    fn with_vram_asked(v3: bool, asked: &[u32], body: impl FnOnce(&mut Ga10xGpu)) {
+        let done = [0u8; 40];
+        let answers: std::vec::Vec<_> = asked.iter().map(|&f| (f, &done[..])).collect();
+        with_vram_answers(v3, &answers, body);
+    }
+
+    /// The same with the firmware's `answers` in their order.
+    fn with_vram_answers(v3: bool, answers: &[(u32, &[u8])], body: impl FnOnce(&mut Ga10xGpu)) {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                unsafe { fixture_vram(0) };
+            }
+        }
+        let _off = Off;
+        let mut map = [0u64; 4];
+        unsafe { fixture_vram(map.len() as u64 * 64 * 0x1000) };
+        crate::ga10x_gsp::with_test_rm_replies(answers, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0035, gsp, || {
+                let g = crate::ga10x::get(0x0007_0035).unwrap();
+                g.mem.test_set_pool(0x400_0000, &mut map);
+                g.mem.v3 = v3;
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                g.golden_done = true;
+                // the context buffers MAIN (16 pages), PM and PATCH
+                (g.gr_size[0], g.gr_size[9], g.gr_size[0x10]) = (0x1_0000, 0x1000, 0x1000);
+                body(g);
+            });
+        });
+    }
+
+    fn fill_pool_leaving(g: &mut Ga10xGpu, pages: u64) -> (u64, u64) {
+        let bytes = g.mem.int_top - g.mem.int_floor - pages * 0x1000;
+        (g.mem.alloc(bytes, 0x1000).unwrap(), bytes)
+    }
+
+    #[test]
+    fn new_channels_and_contexts_leave_the_last_pages_for_rm_tables() {
+        with_vram(true, 0, |g| {
+            fill_pool_leaving(g, 16);
+            (g.objs.tsg[0].client, g.objs.tsg[0].handle) = (PROGRAM_A, GROUP);
+            g.objs.note_tsg_used(0);
+            assert_eq!(
+                channel_alloc(
+                    g,
+                    PROGRAM_A,
+                    GROUP,
+                    GROUP + 1,
+                    0xc96f,
+                    &mut [],
+                    0x1000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                Ok(ST_NO_MEMORY)
+            );
+            g.objs.test_seed_chan(0, PROGRAM_A, GROUP, GROUP + 1, 8);
+            let engine = 0x13; // NVDEC
+            g.objs.chan[0].engine = engine;
+            g.objs.flcn_loaded = true;
+            g.objs.flcn_count = 1;
+            g.objs.flcn_desc[0] = media_eng_desc(engine).unwrap();
+            g.objs.flcn_ctx_size[0] = 0x4000;
+            assert_eq!(
+                media_object_alloc(g, PROGRAM_A, 0x2080, GROUP + 1, GROUP + 2, 0xceb0, &mut []),
+                Ok(ST_NO_MEMORY)
+            );
+            assert_eq!(g.objs.chan[0].flcn_ctx_pa, 0);
+
+            g.golden_done = false;
+            assert_eq!(
+                gr_object_alloc(g, PROGRAM_A, 0x2080, GROUP + 1, GROUP + 2, 0xce97, &mut []),
+                Ok(ST_NO_MEMORY)
+            );
+            assert!(!g.golden_held.held);
+            assert_eq!(g.objs.chan[0].internal_tsg_slot, 0);
+            assert_eq!(g.mem.int_peak, g.mem.int_top - g.mem.int_floor - 16 * 0x1000);
+
+            // Three sets of v3 directories use fifteen pages. The small leaf uses the last one.
+            let mut root = 0;
+            for _ in 0..3 {
+                root = g.mem.vas_server_pdes(&mut [0; 0xb8]).unwrap();
+            }
+            let va = crate::ga10x_mem::SPLIT_VAS_START;
+            g.mem.map4k(root, va, 0x8000_0000, false).unwrap();
+            assert_ne!(g.mem.probe4k(root, va).1, 0);
+            assert_eq!(g.mem.int_used, g.mem.int_top - g.mem.int_floor);
+        });
+    }
+
+    #[test]
+    fn gr_context_refusal_returns_no_memory_and_releases_partial_backing() {
+        // Room above the reserve for just MAIN, then for MAIN and PM, then a truly full pool.
+        for pages in [32, 33, 0] {
+            with_vram(true, 1, |g| {
+                let (taken, bytes) = fill_pool_leaving(g, pages);
+                g.objs.test_seed_chan(0, PROGRAM_A, PROGRAM_A, GROUP + 1, 8);
+                let alloc = |g: &mut Ga10xGpu| {
+                    gr_object_alloc(g, PROGRAM_A, 0x2080, GROUP + 1, GROUP + 2, 0xce97, &mut [])
+                };
+                assert_eq!(alloc(g), Ok(0x51), "{pages} pages free");
+                assert_eq!(g.mem.int_used, bytes, "{pages} pages free");
+                assert_eq!(g.objs.chan[0].internal_tsg_slot, 0);
+                assert_eq!(g.objs.chan[0].tsg, 0);
+                assert_eq!(g.objs.tsg_end, 0);
+                assert!(!g.gr_global_init);
+
+                g.mem.free(taken, bytes);
+                assert_eq!(alloc(g), Ok(0));
+                assert_eq!(
+                    g.objs.tsg[0].ctx,
+                    [taken, taken + 0x1_0000, taken + 0x1_1000]
+                );
+                obj_free(g, PROGRAM_A, GROUP + 1);
+                assert_eq!(g.mem.int_used, 0);
+            });
+        }
+    }
+
+    /// The group of a channel of its own: a promotion that the firmware refuses leaves nothing of it, the next try gets
+    /// the same memory, and the end of the whole program finds the group and returns everything.
+    #[test]
+    fn a_failed_promotion_leaves_no_group_and_the_end_of_the_program_returns_the_next_one() {
+        let done = [0u8; 40];
+        let mut refused = done;
+        fw::wr32(&mut refused, 12, ST_INSUFFICIENT_PERMISSIONS).unwrap();
+        let answers = [
+            (fw::function::GSP_RM_CONTROL, &refused[..]),
+            (fw::function::GSP_RM_CONTROL, &done[..]),
+            (fw::function::GSP_RM_ALLOC, &done[..]),
+        ];
+        with_vram_answers(true, &answers, |g| {
+            g.objs.test_seed_chan(0, PROGRAM_A, PROGRAM_A, GROUP + 1, 8);
+            let alloc = |g: &mut Ga10xGpu| {
+                gr_object_alloc(g, PROGRAM_A, 0x2080, GROUP + 1, GROUP + 2, 0xce97, &mut [])
+            };
+            assert_eq!(alloc(g), Ok(ST_INSUFFICIENT_PERMISSIONS));
+            assert_eq!((g.objs.chan[0].tsg, g.objs.chan[0].internal_tsg_slot), (0, 0));
+            assert_eq!((g.objs.tsg[0].handle, g.objs.tsg_end), (0, 0));
+            assert_eq!(g.mem.int_used, 0);
+
+            assert_eq!(alloc(g), Ok(0));
+            assert_eq!((g.objs.chan[0].internal_tsg_slot, g.objs.tsg_end), (1, 1));
+            assert_eq!(g.mem.int_used, 18 * 0x1000);
+            client_free(g, PROGRAM_A);
+            assert_eq!((g.objs.tsg[0].handle, g.objs.tsg_end), (0, 0));
+            assert_eq!(g.mem.int_used, 0);
+        });
+    }
+
+    /// The golden channel's MAIN alone would fit above the reserve, its four pieces together don't: none is taken and the
+    /// firmware is not asked.
+    #[test]
+    fn the_golden_channel_is_refused_as_a_unit() {
+        with_vram(true, 0, |g| {
+            let (_, bytes) = fill_pool_leaving(g, 34); // 16 are kept back, MAIN takes 16, PATCH 1, two pages more
+            g.objs.test_seed_chan(0, PROGRAM_A, PROGRAM_A, GROUP + 1, 8);
+            g.golden_done = false;
+            assert_eq!(
+                gr_object_alloc(g, PROGRAM_A, 0x2080, GROUP + 1, GROUP + 2, 0xce97, &mut []),
+                Ok(ST_NO_MEMORY)
+            );
+            assert_eq!((g.mem.int_used, g.mem.int_peak), (bytes, bytes));
+        });
+    }
+
+    /// A kernel-managed space `SPACE` of `client` with its first directories. Returns its root.
+    fn new_space(g: &mut Ga10xGpu, client: u32) -> u64 {
+        let root = g.mem.vas_server_pdes(&mut [0; 0xb8]).unwrap();
+        let slot = g.objs.free_vas_slot().unwrap();
+        g.objs.vas[slot] = Vas {
+            client,
+            parent: client,
+            handle: SPACE,
+            gsp_handle: SPACE,
+            retained: false,
+            root,
+            space_id: u64::from(client),
+        };
+        g.objs.note_vas_used(slot);
+        root
+    }
+
+    /// A group of `client` with a channel in its `SPACE`, and a graphics object there: this maps the group's context
+    /// buffers. Returns the group's record.
+    fn graphics_group(g: &mut Ga10xGpu, client: u32, group: u32) -> Tsg {
+        graphics_group_in(g, client, group, SPACE)
+    }
+
+    fn graphics_group_in(g: &mut Ga10xGpu, client: u32, group: u32, space: u32) -> Tsg {
+        let t = g.objs.tsg.iter().position(|t| t.handle == 0).unwrap();
+        (
+            g.objs.tsg[t].client,
+            g.objs.tsg[t].handle,
+            g.objs.tsg[t].vas,
+        ) = (client, group, space);
+        g.objs.note_tsg_used(t);
+        let c = g.objs.chan.iter().position(|c| c.handle == 0).unwrap();
+        g.objs
+            .test_seed_chan(c, client, group, group + 1, 8 + c as u32);
+        (g.objs.chan[c].tsg, g.objs.chan[c].vas) = (group, space);
+        assert_eq!(
+            gr_object_alloc(g, client, 0x2080, group + 1, group + 2, 0xce97, &mut [0; 8]),
+            Ok(0)
+        );
+        g.objs.tsg[t]
+    }
+
+    fn free_group(g: &mut Ga10xGpu, client: u32, group: u32) {
+        obj_free(g, client, group + 1);
+        obj_free(g, client, group);
+    }
+
+    /// The page-table entries for the context buffers of `t` in the space with root `root`, 0 where there is none.
+    fn ctx_entries(g: &Ga10xGpu, root: u64, t: &Tsg) -> std::vec::Vec<u64> {
+        let pages = |k: usize| {
+            (0..t.ctx_map_len[k])
+                .step_by(0x1000)
+                .map(move |off| t.ctx_map_va[k] + off)
+        };
+        (0..3)
+            .flat_map(pages)
+            .map(|va| g.mem.probe4k(root, va).1)
+            .collect()
+    }
+
+    /// A program frees its address space, and later a group that was mapped there. In between the pages of the space's
+    /// tables get a new owner. The group's release must not follow the old tables and clear entries in that memory.
+    #[test]
+    fn a_group_outliving_its_space_leaves_the_memory_of_another_program_alone() {
+        let mut cleared = std::vec::Vec::new();
+        for (v3, retried) in [(true, false), (true, true), (false, false), (false, true)] {
+            with_vram(v3, 3, |g| {
+                // Someone who is gone soon. What they leave below is enough for small things, not for a MAIN buffer.
+                let low = g.mem.alloc(0xc000, 0x1000).unwrap();
+                let root_b = new_space(g, PROGRAM_B);
+                let root_a = new_space(g, PROGRAM_A);
+                graphics_group(g, PROGRAM_A, GROUP);
+                graphics_group(g, PROGRAM_A, GROUP + 0x10);
+                let last_table = low + g.mem.int_used - 0x1000;
+                g.mem.free(low, 0xc000);
+
+                unsafe { fixture_vram_tlb(!retried) };
+                obj_free(g, PROGRAM_A, SPACE);
+                unsafe { fixture_vram_tlb(true) };
+                let space_a = u64::from(PROGRAM_A);
+                assert_eq!(
+                    retry_unretired_vas(g, root_a, space_a),
+                    retried.then_some(true)
+                );
+
+                let b = graphics_group(g, PROGRAM_B, GROUP);
+                let main = b.ctx[0]..b.ctx[0] + b.ctx_size[0];
+                assert!(
+                    main.contains(&last_table),
+                    "B's MAIN buffer lies where a table of A's space was"
+                );
+                g.mem.fill(main.start, 0xb0b0_b0b0, b.ctx_size[0]).unwrap();
+                let entries = ctx_entries(g, root_b, &b);
+                assert!(entries.len() == 18 && !entries.contains(&0));
+
+                free_group(g, PROGRAM_A, GROUP);
+                free_group(g, PROGRAM_A, GROUP + 0x10);
+                cleared.push(main.step_by(8).filter(|&at| g.mem.rd64(at) == 0).count());
+                assert_eq!(ctx_entries(g, root_b, &b), entries);
+
+                free_group(g, PROGRAM_B, GROUP);
+                obj_free(g, PROGRAM_B, SPACE);
+                assert_eq!(g.mem.int_used, 0, "each buffer and table went back once");
+            });
+        }
+        assert_eq!(cleared, [0; 4], "words of B's MAIN buffer");
+    }
+
+    /// The card doesn't confirm the invalidate when a group ends. The next group must not get the buffers the TLB may
+    /// still know. A confirmed end gives everything back as before.
+    #[test]
+    fn buffers_of_a_group_stay_out_of_the_pool_while_the_tlb_may_know_them() {
+        for v3 in [true, false] {
+            with_vram(v3, 2, |g| {
+                new_space(g, PROGRAM_A);
+                let a = graphics_group(g, PROGRAM_A, GROUP);
+                let used = g.mem.int_used;
+                unsafe { fixture_vram_tlb(false) };
+                free_group(g, PROGRAM_A, GROUP);
+                unsafe { fixture_vram_tlb(true) };
+                let b = graphics_group(g, PROGRAM_A, GROUP);
+                assert!(a.ctx.iter().all(|pa| !b.ctx.contains(pa)), "v3 {v3}");
+                free_group(g, PROGRAM_A, GROUP);
+                assert_eq!(g.mem.int_used, used, "v3 {v3}: only A's buffers are kept");
+            });
+        }
+    }
+
+    const VIDEO: u32 = 0xc56f_0020;
+
+    /// A channel `VIDEO` of `client` in its `SPACE` and a video decoder on it, whose context has 3 pages. Returns the
+    /// decoder's status and the channel's slot.
+    fn video_channel(g: &mut Ga10xGpu, client: u32) -> (Result<u32, i32>, usize) {
+        let c = (0..MAX_CHAN)
+            .find(|&c| {
+                g.objs.chan[c].handle == 0
+                    || (g.objs.chan[c].client, g.objs.chan[c].handle) == (client, VIDEO)
+            })
+            .unwrap();
+        g.objs
+            .test_seed_chan(c, client, client, VIDEO, 8 + c as u32);
+        (g.objs.chan[c].vas, g.objs.chan[c].engine) = (SPACE, 0x13);
+        (g.objs.flcn_loaded, g.objs.flcn_count) = (true, 1);
+        (g.objs.flcn_desc[0], g.objs.flcn_ctx_size[0]) = (media_eng_desc(0x13).unwrap(), 0x3000);
+        let st = media_object_alloc(g, client, 0x2080, VIDEO, VIDEO + 1, 0xcfb0, &mut [0; 8]);
+        (st, c)
+    }
+
+    /// Which of the 3 pages of the video context of the channel in slot `c` the space with root `root` maps.
+    fn video_entries(g: &Ga10xGpu, root: u64, c: usize) -> [bool; 3] {
+        let va = FLCN_CTX_VA_BASE + (8 + c as u64) * FLCN_CTX_VA_STRIDE;
+        [0, 1, 2].map(|k| g.mem.probe4k(root, va + k * 0x1000).1 != 0)
+    }
+
+    /// Whoever frees a device frees its address space before the video channel in it. As long as the tables are there (a
+    /// duplicate uses them, the card did not confirm their invalidate, or the firmware did not confirm the free), the
+    /// channel takes its context out of them first, and the pages go back only after a confirmed invalidate.
+    #[test]
+    fn a_video_context_goes_back_unmapped_although_the_handle_of_its_space_is_gone() {
+        for v3 in [true, false] {
+            for case in ["duplicate", "unconfirmed", "still unconfirmed", "retained"] {
+                with_vram(v3, 1, |g| {
+                    let root = new_space(g, PROGRAM_A);
+                    let (st, c) = video_channel(g, PROGRAM_A);
+                    assert_eq!((st, video_entries(g, root, c)), (Ok(0), [true; 3]));
+                    let (pa, used) = (g.objs.chan[c].flcn_ctx_pa, g.mem.int_used);
+                    match case {
+                        "duplicate" => {
+                            vas_dup(g, PROGRAM_A, SPACE, PROGRAM_B, PROGRAM_B, SPACE + 1).unwrap()
+                        }
+                        "retained" => mark_vas_retained(g, PROGRAM_A, SPACE),
+                        _ => unsafe { fixture_vram_tlb(false) },
+                    }
+                    if case != "retained" {
+                        obj_free(g, PROGRAM_A, SPACE);
+                    }
+                    unsafe { fixture_vram_tlb(case != "still unconfirmed") };
+                    assert_eq!(vas_root(g, PROGRAM_A, SPACE), None);
+                    assert_eq!(
+                        video_entries(g, root, c),
+                        [true; 3],
+                        "v3 {v3}, {case}: the tables are there"
+                    );
+
+                    obj_free(g, PROGRAM_A, VIDEO);
+                    assert_eq!(video_entries(g, root, c), [false; 3], "v3 {v3}, {case}");
+                    let kept = if case == "still unconfirmed" {
+                        0x3000
+                    } else {
+                        0
+                    };
+                    assert_eq!(g.mem.int_used, used - 0x3000 + kept, "v3 {v3}, {case}");
+                    unsafe { fixture_vram_tlb(true) };
+                    assert_eq!(
+                        g.mem.alloc(0x3000, 0x1000).unwrap() == pa,
+                        kept == 0,
+                        "v3 {v3}, {case}: the next owner"
+                    );
+                });
+            }
+        }
+    }
+
+    /// The tables of the space are gone and their pages have a new owner. The video channel goes later: it leaves that
+    /// memory alone and gives its context back.
+    #[test]
+    fn a_video_channel_outliving_the_tables_of_its_space_leaves_their_next_owner_alone() {
+        for v3 in [true, false] {
+            with_vram(v3, 1, |g| {
+                let root = new_space(g, PROGRAM_A);
+                let (st, c) = video_channel(g, PROGRAM_A);
+                assert_eq!((st, video_entries(g, root, c)), (Ok(0), [true; 3]));
+                let entry = (0..512)
+                    .map(|i| g.mem.rd64(root + i * 8))
+                    .find(|&e| e != 0)
+                    .unwrap();
+                let used = g.mem.int_used;
+                obj_free(g, PROGRAM_A, SPACE);
+                let pages: std::vec::Vec<u64> = (g.mem.int_used..used)
+                    .step_by(0x1000)
+                    .map(|_| g.mem.alloc(0x1000, 0x1000).unwrap())
+                    .collect();
+                assert!(
+                    pages.contains(&root)
+                        && g.mem.pde_target(entry).is_some_and(|t| pages.contains(&t))
+                );
+                // every word leads on to another page of the new owner: following the old root would end in a store there
+                let words = || {
+                    pages
+                        .iter()
+                        .flat_map(|&page| (0..512).map(move |i| page + i * 8))
+                };
+                words().for_each(|at| g.mem.wr64(at, entry));
+                obj_free(g, PROGRAM_A, VIDEO);
+                assert_eq!(
+                    words().filter(|&at| g.mem.rd64(at) != entry).count(),
+                    0,
+                    "v3 {v3}"
+                );
+                pages.iter().for_each(|&page| g.mem.free(page, 0x1000));
+                assert_eq!(g.mem.int_used, 0, "v3 {v3}: each page went back once");
+            });
+        }
+    }
+
+    /// A video context that could not be promoted goes back to the pool, but not when the card did not confirm the
+    /// invalidate behind the cleared entries: the next channel must not get pages the TLB may still know.
+    #[test]
+    fn a_video_context_that_was_not_promoted_goes_back_only_after_a_confirmed_invalidate() {
+        let done = [0u8; 40];
+        let mut refused = done;
+        fw::wr32(&mut refused, 12, ST_INSUFFICIENT_PERMISSIONS).unwrap();
+        let answers = [
+            (fw::function::GSP_RM_CONTROL, &refused[..]),
+            (fw::function::GSP_RM_CONTROL, &done[..]),
+            (fw::function::GSP_RM_ALLOC, &done[..]),
+        ];
+        for v3 in [true, false] {
+            with_vram_answers(v3, &answers, |g| {
+                let root = new_space(g, PROGRAM_A);
+                let (st, c) = video_channel(g, PROGRAM_A);
+                assert_eq!(
+                    (st, video_entries(g, root, c)),
+                    (Ok(ST_INSUFFICIENT_PERMISSIONS), [false; 3])
+                );
+                let used = g.mem.int_used; // the space's tables; the refused context went back
+                let pa = g.mem.alloc(0x3000, 0x1000).unwrap();
+                g.mem.free(pa, 0x3000);
+
+                unsafe { fixture_vram_tlb(false) };
+                assert_eq!(video_channel(g, PROGRAM_A), (Err(-110), c));
+                assert_eq!(video_entries(g, root, c), [false; 3]);
+                unsafe { fixture_vram_tlb(true) };
+                assert_eq!(
+                    g.mem.int_used,
+                    used + 0x3000,
+                    "v3 {v3}: kept out of the pool"
+                );
+                assert_eq!(video_channel(g, PROGRAM_A), (Ok(0), c));
+                assert!(
+                    g.objs.chan[c].flcn_ctx_pa.abs_diff(pa) >= 0x3000,
+                    "v3 {v3}: other pages"
+                );
+                obj_free(g, PROGRAM_A, VIDEO);
+                assert_eq!(
+                    g.mem.int_used,
+                    used + 0x3000,
+                    "v3 {v3}: a confirmed end gives its own back"
+                );
+            });
+        }
+    }
+
+    /// With a card that answers: a program that decodes video opens and closes 200 times, in each order a close can
+    /// have, also while another program holds a duplicate of its space. The pool is as full as before each time, and the
+    /// next one gets the same pages.
+    #[test]
+    fn two_hundred_video_programs_leave_the_pool_as_full_as_before() {
+        for v3 in [true, false] {
+            for order in [
+                "channel, space",
+                "space, channel",
+                "whole client",
+                "duplicate stays",
+            ] {
+                with_vram(v3, 1, |g| {
+                    let mut first = None;
+                    for round in 0..200 {
+                        crate::ga10x::test_answer_again(g);
+                        let root = new_space(g, PROGRAM_A);
+                        let (st, c) = video_channel(g, PROGRAM_A);
+                        assert_eq!((st, video_entries(g, root, c)), (Ok(0), [true; 3]));
+                        let now = (root, g.objs.chan[c].flcn_ctx_pa, g.mem.int_used);
+                        assert_eq!(
+                            *first.get_or_insert(now),
+                            now,
+                            "v3 {v3}, {order}, round {round}"
+                        );
+                        match order {
+                            "channel, space" => [VIDEO, SPACE].map(|h| obj_free(g, PROGRAM_A, h)),
+                            "space, channel" => [SPACE, VIDEO].map(|h| obj_free(g, PROGRAM_A, h)),
+                            "whole client" => [client_free(g, PROGRAM_A), ()],
+                            _ => {
+                                vas_dup(g, PROGRAM_A, SPACE, PROGRAM_B, PROGRAM_B, SPACE + 1)
+                                    .unwrap();
+                                [SPACE, VIDEO].map(|h| obj_free(g, PROGRAM_A, h));
+                                [obj_free(g, PROGRAM_B, SPACE + 1), ()]
+                            }
+                        };
+                        assert_eq!(g.mem.int_used, 0, "v3 {v3}, {order}, round {round}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// The space of the other program even has the same root page.
+    #[test]
+    fn a_group_outliving_its_space_leaves_the_tables_on_the_same_root_page_alone() {
+        for v3 in [true, false] {
+            with_vram(v3, 2, |g| {
+                let root_a = new_space(g, PROGRAM_A);
+                graphics_group(g, PROGRAM_A, GROUP);
+                obj_free(g, PROGRAM_A, SPACE);
+
+                let root_b = new_space(g, PROGRAM_B);
+                assert_eq!(root_b, root_a);
+                let b = graphics_group(g, PROGRAM_B, GROUP);
+                let entries = ctx_entries(g, root_b, &b);
+                assert!(entries.len() == 18 && !entries.contains(&0));
+                free_group(g, PROGRAM_A, GROUP);
+                assert_eq!(ctx_entries(g, root_b, &b), entries);
+
+                free_group(g, PROGRAM_B, GROUP);
+                obj_free(g, PROGRAM_B, SPACE);
+                assert_eq!(g.mem.int_used, 0);
+            });
+        }
+    }
+
+    /// As long as the tables are there, a group that goes must take its buffers out of them: a duplicate of the space
+    /// still uses them, or the TLB can still know them because its invalidate failed. Other groups are not concerned.
+    #[test]
+    fn a_group_outliving_its_space_is_unmapped_while_the_tables_are_there() {
+        for (v3, duplicate) in [(true, false), (true, true), (false, false), (false, true)] {
+            with_vram(v3, 2, |g| {
+                let (root_a, root_b) = (new_space(g, PROGRAM_A), new_space(g, PROGRAM_B));
+                let (a, b) = (
+                    graphics_group(g, PROGRAM_A, GROUP),
+                    graphics_group(g, PROGRAM_B, GROUP),
+                );
+                if duplicate {
+                    vas_dup(g, PROGRAM_A, SPACE, PROGRAM_B, PROGRAM_B, SPACE + 1).unwrap();
+                }
+                unsafe { fixture_vram_tlb(duplicate) };
+                obj_free(g, PROGRAM_A, SPACE);
+                unsafe { fixture_vram_tlb(true) };
+                assert!(!ctx_entries(g, root_a, &a).contains(&0));
+                free_group(g, PROGRAM_A, GROUP);
+                assert_eq!(
+                    ctx_entries(g, root_a, &a),
+                    [0; 18],
+                    "v3 {v3}, duplicate {duplicate}"
+                );
+                if duplicate {
+                    obj_free(g, PROGRAM_B, SPACE + 1);
+                } else {
+                    assert_eq!(
+                        retry_unretired_vas(g, root_a, u64::from(PROGRAM_A)),
+                        Some(true)
+                    );
+                }
+
+                assert!(!ctx_entries(g, root_b, &b).contains(&0));
+                free_group(g, PROGRAM_B, GROUP);
+                assert_eq!(
+                    ctx_entries(g, root_b, &b),
+                    [0; 18],
+                    "v3 {v3}, B's own space"
+                );
+                obj_free(g, PROGRAM_B, SPACE);
+                assert_eq!(g.mem.int_used, 0);
+            });
+        }
+    }
+
+    /// Wherever context entries are set or cleared: first the entries, then the framebuffer flush, then the TLB
+    /// invalidate, and only then the buffer is used or goes back.
+    #[test]
+    fn context_entries_are_flushed_and_then_invalidated_at_every_place() {
+        use fw::function::{GSP_RM_ALLOC, GSP_RM_CONTROL};
+        let owed = || unsafe { fixture_vram_owed() };
+        with_vram(true, 2, |g| {
+            let root = new_space(g, PROGRAM_A);
+            graphics_group(g, PROGRAM_A, GROUP);
+            assert_eq!(owed(), 0, "gr_object_alloc");
+            let c = g.objs.chan(PROGRAM_A, GROUP + 1).unwrap();
+            g.objs.chan[c].engine = 0x13; // the first video decoder, with a context of 3 pages
+            (g.objs.flcn_loaded, g.objs.flcn_count) = (true, 1);
+            (g.objs.flcn_desc[0], g.objs.flcn_ctx_size[0]) =
+                (media_eng_desc(0x13).unwrap(), 0x3000);
+            let va = FLCN_CTX_VA_BASE + u64::from(g.objs.chan[c].chid) * FLCN_CTX_VA_STRIDE;
+            let entries =
+                |g: &Ga10xGpu| [0, 1, 2].map(|k| g.mem.probe4k(root, va + k * 0x1000).1 != 0);
+            let video = |g: &mut Ga10xGpu| {
+                media_object_alloc(
+                    g,
+                    PROGRAM_A,
+                    0x2080,
+                    GROUP + 1,
+                    GROUP + 3,
+                    0xcfb0,
+                    &mut [0; 8],
+                )
+            };
+
+            unsafe { fixture_vram_tlb(false) };
+            assert_eq!(video(g), Err(-110), "not promoted without its invalidate");
+            unsafe { fixture_vram_tlb(true) };
+            assert_eq!((entries(g), owed()), ([false; 3], 1), "media roll-back");
+
+            assert_eq!(video(g), Ok(0));
+            assert_eq!((entries(g), owed()), ([true; 3], 0), "media set-up");
+            obj_free(g, PROGRAM_A, GROUP + 1);
+            assert_eq!((entries(g), owed()), ([false; 3], 0), "chan_release");
+            obj_free(g, PROGRAM_A, GROUP);
+            assert_eq!(owed(), 0, "tsg_release");
+        });
+        // client, device, subdevice, space and its directories, and no channel without the invalidate
+        let asked = [&[GSP_RM_ALLOC; 4][..], &[GSP_RM_CONTROL]].concat();
+        with_vram_asked(true, &asked, |g| {
+            let [main, patch] = [0x1_0000, 0x1000].map(|size| g.mem.alloc(size, 0x1000).unwrap());
+            let ctx = [0x1_0000, 0, 0x1000];
+            unsafe { fixture_vram_tlb(false) };
+            let done = golden_run(g, main, patch, ctx, 0, 0, 1, 0, 0, &mut false);
+            assert_eq!(done, Err(-110));
+            let root = vas_root(g, GOLD_CLIENT, GOLD_VAS).unwrap();
+            let last = [0x1_2001_f000, 0x1_2002_0000].map(|va| g.mem.probe4k(root, va).1 != 0);
+            assert_eq!((last, owed()), ([true; 2], 1), "golden_run");
+        });
+    }
+
+    /// Every group that is mapped in the space forgets it: the first and the last of the table, an implicit one, and one
+    /// of another program, which has a duplicate of the space. Also a space that has no number yet. The buffers stay, and
+    /// a group in another space keeps its root.
+    #[test]
+    fn every_group_in_a_space_forgets_it_when_its_tables_go() {
+        for numbered in [true, false] {
+            with_vram(true, 4, |g| {
+                let (root_a, root_b) = (new_space(g, PROGRAM_A), new_space(g, PROGRAM_B));
+                if !numbered {
+                    let v = g.objs.vas.iter().position(|v| v.root == root_a).unwrap();
+                    g.objs.vas[v].space_id = 0;
+                }
+                vas_dup(g, PROGRAM_A, SPACE, PROGRAM_B, PROGRAM_B, SPACE + 1).unwrap();
+                graphics_group(g, PROGRAM_A, GROUP);
+                graphics_group(g, PROGRAM_B, GROUP);
+                graphics_group(g, PROGRAM_A, GROUP + 0x10);
+                g.objs.tsg[2].implicit = true;
+                graphics_group_in(g, PROGRAM_B, GROUP + 0x20, SPACE + 1);
+                let roots = |g: &Ga10xGpu| [0, 1, 2, 3].map(|t| g.objs.tsg[t].ctx_map_root);
+                let buffers = |g: &Ga10xGpu| {
+                    [0, 1, 2, 3].map(|t| (g.objs.tsg[t].ctx_promoted, g.objs.tsg[t].ctx))
+                };
+                let before = buffers(g);
+                assert_eq!(roots(g), [root_a, root_b, root_a, root_a]);
+                obj_free(g, PROGRAM_A, SPACE);
+                assert_eq!(
+                    roots(g),
+                    [root_a, root_b, root_a, root_a],
+                    "the duplicate holds the tables"
+                );
+                obj_free(g, PROGRAM_B, SPACE + 1);
+                assert_eq!(roots(g), [0, root_b, 0, 0], "numbered {numbered}");
+                assert_eq!(buffers(g), before);
+                client_free(g, PROGRAM_A);
+                client_free(g, PROGRAM_B);
+                assert_eq!(g.mem.int_used, 0, "each buffer and table went back once");
+            });
+        }
     }
 }

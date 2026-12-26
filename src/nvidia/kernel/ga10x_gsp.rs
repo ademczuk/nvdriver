@@ -31,6 +31,28 @@ use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
+#[cfg(all(not(test), not(feature = "host")))]
+mod reply_time {
+    unsafe extern "C" {
+        fn nv_rs_lt_rpc(enter: bool);
+    }
+
+    pub(super) struct Timer;
+
+    pub(super) fn begin() -> Timer {
+        // SAFETY: the module hook takes no references and checks RM ownership.
+        unsafe { nv_rs_lt_rpc(true) };
+        Timer
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            // SAFETY: balance begin on every exit, including transport errors.
+            unsafe { nv_rs_lt_rpc(false) };
+        }
+    }
+}
+
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -197,8 +219,8 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
-/// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
-const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
+pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
@@ -332,7 +354,15 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
 /// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
 /// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
 /// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
-pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll_sleep(us: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_pausing(us, cond, || sleep_us(20))
+}
+
+pub(crate) fn poll_pausing(
+    us: u64,
+    mut cond: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> bool {
     let start = now_ns();
     let end = start + us * 1000;
     loop {
@@ -351,7 +381,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
                 }
             }
         } else {
-            sleep_us(20);
+            pause();
         }
     }
 }
@@ -786,6 +816,8 @@ pub(crate) struct Ga10xGsp {
     /// 615: status-queue reads since the last record read that left the head record queued (a failed shared-memory
     /// read, a record not yet published whole, or a failed retirement); the first of a run is logged.
     gmc_rx_stalls: u8,
+    /// Exact reservation sent in this boot's system info, before display handoff.
+    pub console_mem_size: u64,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
     /// Channel id the CE scrubber is watching. `0` means none. An `EVENT_RC_TRIGGERED`
@@ -1664,7 +1696,7 @@ impl Ga10xGsp {
         // before GSP-RM reports the user register access map: the stock heap size without it and without the CPU-RM
         // reserved memory
         self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
-                  id, info.pma.total(0, 0), pci.max_user_va, u64::from(info.split_vas));
+                  id, info.pma.total(0, 0, 0), pci.max_user_va, u64::from(info.split_vas));
     }
 
     #[inline(never)]
@@ -2320,6 +2352,8 @@ impl Ga10xGsp {
         rx: &mut [u8],
         timeout_ms: u64,
     ) -> Result<(u32, usize), i32> {
+        #[cfg(all(not(test), not(feature = "host")))]
+        let _reply_timer = reply_time::begin();
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
             let left = end.saturating_sub(now_ns()) / 1000;
@@ -2553,7 +2587,9 @@ impl Ga10xGsp {
                     let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
                     let mut plug_mask = 0u32;
                     let mut unplug_mask = 0u32;
-                    if n >= 0x1d + 8 {
+                    // RPC padding after eventData is not part of the callback payload.
+                    let size = fw::rd32(p, 0x18).unwrap_or(0) as usize;
+                    if size >= 8 && size <= n - 0x1d {
                         plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
                         unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
                     }
@@ -2850,6 +2886,11 @@ impl Ga10xGsp {
             self.posted_spill_head = 0;
         }
         Some(ev)
+    }
+
+    /// Decoded notifications awaiting delivery, including unread overflow.
+    pub(crate) fn posted_depth(&self) -> u64 {
+        u64::from(self.posted_count) + (self.posted_spill.0.len() - self.posted_spill_head) as u64
     }
 
     /// True if any decoded `EVENT_POST_EVENT` records are queued in `posted_events`.
@@ -3162,6 +3203,8 @@ impl Ga10xGsp {
         // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
         // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
+        #[cfg(all(not(test), not(feature = "host")))]
+        let _reply_timer = reply_time::begin();
         let start = now_ns();
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
@@ -3720,6 +3763,11 @@ impl Ga10xGsp {
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
             bdf,
+            console_mem_size: if self.display_fused_off {
+                0
+            } else {
+                gsp_gmc::reserved_console_size(info.console_fb_size, info.primary_vga != 0)
+            },
             max_user_va: info.max_user_va,
             pci_config_mirror_base: mirror_base,
             pci_config_mirror_size: mirror_size,
@@ -3753,6 +3801,7 @@ impl Ga10xGsp {
         );
         let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
         fw::write_system_info(b.get(), &s).map_err(fw_errno)?;
+        self.console_mem_size = s.console_mem_size;
         // acpiMethodData (_DOD, JT and Optimus _DSM) and bIsPrimary, as nouveau and OpenRM fill them on Optimus
         unsafe {
             nv_rs_ga10x_fill_acpi_sysinfo(
@@ -5477,6 +5526,7 @@ impl Ga10xGsp {
             b.get()[0x380] != 0
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
+        self.console_mem_size = s.console_mem_size;
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
         // release still reads them is not verified, so they are not sent; say so when one was asked for
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
@@ -5679,13 +5729,13 @@ impl Ga10xGsp {
             return Err(EIO);
         }
         let s = si.get();
-        match gsp_gmc::static_info_for_ga10x(s) {
+        match gsp_gmc::static_info_for_ga10x_with_console(s, self.console_mem_size) {
             Some(v) => self.static_gmc = v,
             None => {
                 self.error(
-                    b"gmc: static info has no usable FB region (regions)\0",
+                    b"gmc: no usable FB region after console reservation (regions, bytes)\0",
                     u64::from(s.num_fb_regions),
-                    0,
+                    self.console_mem_size,
                     0,
                     0,
                 );
@@ -5903,6 +5953,16 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// GSP-RM has taken every command, and its answers of `with_test_rm_replies` come once more from the first one: for
+    /// a test that asks the same many times.
+    pub(crate) fn test_answer_again(&mut self) {
+        let q = self.queues;
+        let taken = self.shm_rd32(q.cmdq_write_ptr());
+        self.shm_wr32(q.cmdq_read_ptr(), taken).unwrap();
+        self.shm_wr32(q.msgq_read_ptr(), 0).unwrap();
+        self.rpc_seq = 0;
+    }
+
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
     pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
         let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;

@@ -13,6 +13,7 @@ MOCK = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
@@ -32,19 +33,21 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { struct drm_gem_object *obj[4]; u32 pitches[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_memory { int prepared; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
-struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; u64 modifiers[8]; };
+struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; u64 modifiers[8]; struct { u32 window_channel_class, core_channel_class; } caps; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; };
+struct drm_plane { int type; struct drm_device *dev; };
 struct drm_crtc_state { int unused; };
 struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
+#define nv_rs_c9_primary(...) true
+#define nv_rs_trace_layout_fb(fb, mod) ((void)0)
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;
 static int mock_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
@@ -63,7 +66,8 @@ static struct {
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
-#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
+#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) \
+    memcpy((fb)->pitches, (cmd)->pitches, sizeof((fb)->pitches))
 #define drm_framebuffer_init(dev, fb, funcs) 0
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
 #define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc)
@@ -95,7 +99,7 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     } else {
         assert((intptr_t)fb > 0);
         nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
         plane.type = DRM_PLANE_TYPE_CURSOR;
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
@@ -106,7 +110,54 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     }
     assert(!native.base.refs && !buf.base.refs);
 }
+#define NVIDIA_BL 0x0300000000000010ULL
+static void check_pitch(u32 flags, u64 mod, u32 pitch, u32 second, bool split,
+                        bool c9, bool create, bool primary, bool cursor) {
+    struct drm_device dev = { .nv = { .modifiers = {0, NVIDIA_BL, DRM_FORMAT_MOD_INVALID},
+                                       .caps = {c9 ? 0xc97e : 0, c9 ? 0xc97d : 0} } };
+    struct drm_format_info format = {.num_planes = second ? 2 : 1, .hsub = 1, .vsub = 1};
+    struct scatterlist sg = {.len = 4096};
+    struct sg_table sgt = {.nents = 2, .sgl = &sg};
+    struct nv_rs_gem_object first = {.base.size = 1U << 22};
+    struct nv_rs_gem_object next = {.base.size = 1U << 22,
+        .kind = split ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt};
+    struct drm_file file = {.objects = {&first, &next}};
+    struct drm_mode_fb_cmd2 cmd = {.width = 8, .height = 8, .flags = flags,
+        .handles = {1, 2}, .pitches = {pitch, second}, .modifier = {mod, mod}};
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+
+    if (create) {
+        assert((intptr_t)fb > 0);
+        nv_rs_drm_atomic_state_t state = {.plane = {.crtc = &state.crtc, .fb = fb,
+                                                    .crtc_w = 8, .crtc_h = 8}};
+        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
+        assert(nv_rs_plane_atomic_check(&plane, &state) == (primary ? 0 : -EINVAL));
+        plane.type = DRM_PLANE_TYPE_CURSOR;
+        assert(nv_rs_plane_atomic_check(&plane, &state) == (cursor ? 0 : -EINVAL));
+        state.plane.crtc = NULL;
+        state.plane.fb = NULL;
+        plane.type = DRM_PLANE_TYPE_PRIMARY;
+        assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+        for (u32 i = 0; i < format.num_planes; i++)
+            drm_gem_object_put(fb->obj[i]);
+        free(fb);
+    } else {
+        assert(fb == ERR_PTR(-EINVAL));
+    }
+    assert(!first.base.refs && !next.base.refs);
+}
 int main(void) {
+    check_pitch(2, 0, 13764, 0, false, false, true, false, true);
+    check_pitch(0, 0, 32, 0, false, false, true, false, true);
+    check_pitch(0, 0, 32, 0, false, true, true, false, false);
+    check_pitch(2, NVIDIA_BL, 68, 0, false, false, false, false, false);
+    check_pitch(2, NVIDIA_BL, 64, 68, false, false, false, false, false);
+    check_pitch(2, NVIDIA_BL, 64, 524288, false, false, false, false, false);
+    check_pitch(2, NVIDIA_BL, 64, 68, true, false, true, false, false);
+    check_pitch(0, 0, 524288, 0, false, true, true, false, false);
+    check_pitch(2, NVIDIA_BL, 524224, 64, false, true, true, true, false);
+    check_pitch(2, 0, 13760, 0, false, true, true, true, false);
+    check_pitch(0, 0, 7680, 0, false, false, true, true, true);
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
     check(1, 1, 4096, 8192, true, -EINVAL, 0);
@@ -154,8 +205,14 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
+        if "static bool nv_rs_pitch_valid(" in source:
+            callbacks.insert(1, definition(source, "static bool nv_rs_pitch_valid(", "\n}"))
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,6 +10,10 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/wait.h>
+
+bool nv_rs_surface_layout_enabled(void);
 
 struct sg_table;
 struct module;
@@ -100,7 +104,7 @@ struct nv_rs_kms_connector_info {
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
-	u32 type;             /* enum nv_rs_kms_connector_type */
+	u32 type;             /* enum nv_rs_kms_connector_type, UNKNOWN if a reprobe has no type */
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
@@ -118,6 +122,24 @@ struct nv_rs_kms_mode_timings {
 	u32 vsync_end;
 	u32 vtotal;
 	u32 flags;
+};
+
+struct nv_rs_imp_rates {
+	u32 n;
+	struct nv_rs_kms_mode_timings list[32];
+};
+
+enum nv_rs_imp_event {
+	NV_IMP_BEGIN, NV_IMP_HEAD, NV_IMP_END, NV_IMP_HPD,
+	NV_IMP_SLEEP, NV_IMP_WAKE, NV_IMP_STOP,
+};
+
+/* Borrowed only for NV_IMP_HEAD. The receiver copies even the rate list. */
+struct nv_rs_imp_head {
+	u32 index, dpy;
+	bool active, dp;
+	struct nv_rs_kms_mode_timings mode;
+	const struct nv_rs_imp_rates *rates;
 };
 
 /* Must match Rust #[repr(C)] NvRsModesetVramAlloc in src/nvidia/kernel/modeset_ffi.rs. */
@@ -170,6 +192,8 @@ struct nv_rs_kms_memory {
 	u8  compressible;
 	u8  is_vidmem;
 	u8  no_scanout;
+	u8  picture_kind, picture_kind_known; /* allocation kind, before mapping overrides */
+	u8  picture_bl_inferred; /* generic kind alone does not establish tiling */
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
@@ -185,6 +209,9 @@ struct nv_rs_kms_memory {
 	struct page **pages;
 	void *kmap_addr;
 	u32 refcount;
+	/* Local fbdev vmaps share kmap_addr until the last vunmap. */
+	atomic_t bar1_local_maps;
+	wait_queue_head_t bar1_drain;
 };
 
 struct nv_rs_kms_head_commit {
@@ -213,6 +240,12 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	/* Scalar observations only. Never pass an exporter, fence or task reference. */
+	u32 picture_limit, picture_fb, picture_connector, picture_cpp;
+	u8 picture_import, picture_explicit, picture_reset, picture_fence;
+	/* Optional synchronous callback just before a changed C9 address is submitted. */
+	void (*before_flip)(void *data);
+	void *before_flip_data;
 };
 
 struct nv_rs_kms_device;
@@ -221,12 +254,19 @@ struct nv_rs_kms_semsurf_waiter;
 
 typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 
+void nv_rs_rmapi_set_semsurf_keep(bool enabled);
+bool nv_rs_rmapi_semsurf_keep(void);
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
+
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
 	void (*gpu_remove)(u32 gpu_id);
 	void (*gpu_suspend)(u32 gpu_id);
 	void (*gpu_resume)(u32 gpu_id);
-	void (*hotplug)(u32 gpu_id, u32 dpy_mask);
+	/* A zero connector mask requests the ordinary device-wide event. */
+	void (*hotplug)(u32 gpu_id, u32 connector_mask);
 	void (*vblank)(u32 gpu_id, u32 head);
 };
 
@@ -242,7 +282,7 @@ struct nv_rs_kms_ops {
 	int (*query_connectors)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count);
-	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
+	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id, u32 connector_type,
 			u8 *buf, u32 buf_len, u32 *out_len);
 
 	struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *dev,
@@ -275,7 +315,7 @@ struct nv_rs_kms_ops {
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
-			     u32 fb_format);
+			     u32 fb_format, u32 wake_head);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,
@@ -305,9 +345,23 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* Read-only. No RM queries, mappings or pinning during TEST_ONLY. */
+	bool (*scanout_vram_valid)(const struct nv_rs_kms_memory *mem, u32 offset);
+
+	/* One display. -ENOENT: the card no longer lists it. Any other error says
+	 * nothing about the display, so the caller keeps its last state. */
+	int (*query_connector)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			       struct nv_rs_kms_connector_info *out_conn);
+	/* Bracket one look at a connector: detect, EDID read and mode checks,
+	 * all in the calling task. */
+	void (*look_begin)(struct nv_rs_kms_device *dev, u32 dpy_id);
+	void (*look_end)(struct nv_rs_kms_device *dev);
+	u64 (*probe_modes)(struct nv_rs_kms_device *, enum nv_rs_imp_event,
+			   u64 generation, const struct nv_rs_imp_head *);
 };
 
-#define NV_RS_KMS_ABI_VERSION      2U
+/* Both the memory layout and the ops table changed. Reject mixed pairs. */
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

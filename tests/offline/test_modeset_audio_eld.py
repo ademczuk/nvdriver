@@ -45,12 +45,14 @@ class ModesetAudioEldTests(unittest.TestCase):
             r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef long long s64;
 
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define NV_KMS_H_DISP_COMMON 0x00080003U
@@ -59,7 +61,15 @@ typedef uint32_t u32;
 #define NV0073_CMD_DFP_SET_AUDIO_ENABLE               0x00731150U
 #define NV0073_CMD_DP_SET_AUDIO_MUTESTREAM            0x00731359U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-#define pr_info(...) do {} while (0)
+static char last_info[160];
+static void pr_info(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(last_info, sizeof(last_info), fmt, ap);
+    va_end(ap);
+}
 #define pr_warn_ratelimited(...) do {} while (0)
 
 enum nv_rs_kms_connector_type {
@@ -213,7 +223,7 @@ int main(void)
     commit.audio_max_freq = 7U;
 
     call_count = 0; pm_refcount = 0; hda_puts = 0;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(hs.hw_audio_active);
     assert(call_count == 2);
     assert(pm_refcount == 0 && hda_puts == 1);
@@ -250,7 +260,8 @@ int main(void)
     commit.connector_type = NV_RS_KMS_CONN_DP;
     commit.audio_max_freq = 5U;
     call_count = 0;
-    kms_audio_enable_head(&dev, 1, &hs, &commit);
+    kms_audio_enable_head(&dev, 1, &hs, &commit, 1234);
+    assert(strstr(last_info, "DP audio ELD programmed (dpy=0x200 max_freq=5 Core idle after 1234 us)"));
     assert(hs.hw_audio_active);
     assert(call_count == 3);
     assert(calls[0].cmd == NV0073_CMD_DFP_SET_AUDIO_ENABLE && calls[0].size == 12U && calls[0].payload[8] == 1U);
@@ -279,9 +290,9 @@ int main(void)
     /* 4. eDP and DVI must never enable audio. */
     call_count = 0;
     commit.connector_type = NV_RS_KMS_CONN_EDP;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     commit.connector_type = NV_RS_KMS_CONN_DVI;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(!hs.hw_audio_active && call_count == 0);
 
     /* 5. Partial enable failure must NOT mark active and must retain cleanup for progressed controls. */
@@ -291,7 +302,7 @@ int main(void)
     commit.audio_max_freq = 5U;
     call_count = 0;
     fail_cmd = NV0073_CMD_DP_SET_AUDIO_MUTESTREAM;
-    kms_audio_enable_head(&dev, 1, &hs, &commit);
+    kms_audio_enable_head(&dev, 1, &hs, &commit, -1);
     assert(!hs.hw_audio_active);
     assert(call_count == 2); /* DP enable succeeded, DP unmute failed -> ELD skipped */
     assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_DP_DISABLE);
@@ -308,7 +319,7 @@ int main(void)
     commit.dpy_id = 0x00000100U;
     commit.connector_type = NV_RS_KMS_CONN_HDMI;
     call_count = 0;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(hs.hw_audio_active);
 
     call_count = 0;
@@ -326,11 +337,11 @@ int main(void)
 
     /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
     call_count = 0;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(hs.hw_audio_active);
     fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
     call_count = 0;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(!hs.hw_audio_active);
     assert(hs.hw_audio_cleanup_mask == (NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE));
     assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
@@ -338,7 +349,7 @@ int main(void)
     /* Switching to another display while prior cleanup still fails keeps old display ID intact. */
     commit.dpy_id = 0x00000200U;
     commit.connector_type = NV_RS_KMS_CONN_DP;
-    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    kms_audio_enable_head(&dev, 0, &hs, &commit, -1);
     assert(!hs.hw_audio_active);
     assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
     assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
@@ -349,7 +360,7 @@ int main(void)
     commit.dpy_id = 0x00000100U;
     commit.connector_type = NV_RS_KMS_CONN_HDMI;
     fail_cmd = NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM;
-    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit, -1);
     assert(!dev.heads[1].hw_audio_active);
     assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
     assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
@@ -357,7 +368,7 @@ int main(void)
 
     /* Retrying on successor clears transferred cleanup once RM succeeds. */
     fail_cmd = 0U;
-    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit, -1);
     assert(dev.heads[1].hw_audio_active);
     assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
 
@@ -382,7 +393,7 @@ int main(void)
     commit.connector_type = NV_RS_KMS_CONN_HDMI;
     commit.audio_eld_len = 0U;
     /* While HDA resume still fails, adoption moves the pending obligation onto head 0. */
-    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit, -1);
     assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
     assert(dev.heads[0].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
     assert(dev.heads[0].hw_audio_cleanup_dpy_id == 0x00000100U);

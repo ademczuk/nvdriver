@@ -106,9 +106,7 @@ pub fn write_ring_pages(
         let chunk = rem.len().min(MSG_PAGE_BYTES);
         idx::copy(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
-            for b in &mut ring[base + chunk..base + MSG_PAGE_BYTES] {
-                *b = core::hint::black_box(0);
-            }
+            idx::zero(&mut ring[base + chunk..base + MSG_PAGE_BYTES]);
         }
         rem = &rem[chunk..];
         page = (page + 1) % ring_pages;

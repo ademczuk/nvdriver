@@ -14,6 +14,7 @@
 #include <linux/workqueue.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "irq_adapter.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -290,6 +291,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
+    nv_rs_irq_stop_counts(pdev);
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -563,6 +565,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
+    nv_rs_irq_stop_counts(pdev);
     dev_warn(&pdev->dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
     nv_rs_pci_revoke_bus_master_for_suspend(lease);
     nv_rs_pci_put(lease);
@@ -822,6 +825,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
 
     if (!owner)
         return 1;
+    if (nv_rs_sleep_prepare())
+        return -EBUSY;
     gpu = nv_rs_gpu_owner_state(owner);
     /* With DPM_FLAG_SMART_PREPARE set at probe, returning 0 forces
      * pci_pm_prepare() to disable direct_complete so a GPU whose prior system
@@ -832,6 +837,11 @@ static int nv_rs_pmops_prepare(struct device *dev)
     if (nv_rs_gpu_pm_has_resume_failed(gpu) || nv_rs_gpu_pm_is_suspended(gpu))
         return 0;
     return 1;
+}
+
+static void nv_rs_pmops_complete(struct device *dev)
+{
+    nv_rs_sleep_complete();
 }
 #endif
 
@@ -998,6 +1008,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 static const struct dev_pm_ops nv_rs_pm_ops = {
 #ifdef CONFIG_PM_SLEEP
     .prepare         = nv_rs_pmops_prepare,
+    .complete        = nv_rs_pmops_complete,
 #endif
     .suspend         = nv_rs_pmops_suspend,
     .resume          = nv_rs_pmops_resume,

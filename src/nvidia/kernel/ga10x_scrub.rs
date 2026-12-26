@@ -11,7 +11,7 @@
 //!
 //! All entry points run under the RM API node's lock.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
@@ -53,7 +53,10 @@ const VF_DOORBELL: u32 = 0x00bb_0090;
 const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
-const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+pub(crate) const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+
+// GPU IDs can be reused after removal. Each successfully initialized channel gets a new number.
+static NEXT_CHANNEL: AtomicU64 = AtomicU64::new(1);
 
 /// Off-stack pushbuffer scratch (all callers hold `nv_rs_rmapi_node_lock`).
 static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
@@ -106,6 +109,7 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
+    pub(crate) channel: u64,
     /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
@@ -444,6 +448,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     .ok_or(EINVAL)?;
     submit_and_wait(g, dwords, 1, INIT_TIMEOUT_US)?;
 
+    g.scrub.channel = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
     g.scrub.state = STATE_ACTIVE;
     ga10x_gsp::note(
         g.pci,
@@ -566,6 +571,11 @@ pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
         return None;
     }
     read_sem(g)
+}
+
+/// The old sequence has completed or no longer belongs to the active channel.
+pub(crate) fn wait_over(g: &mut Ga10xGpu, channel: u64, seq: u32) -> bool {
+    g.scrub.channel != channel || sample(g).is_none_or(|done| ce::scrub_seq_reached(done, seq))
 }
 
 /// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
@@ -814,15 +824,96 @@ fn destruct_wait(g: &mut Ga10xGpu) -> (bool, Option<u32>) {
 #[inline(never)]
 pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
     let (waited, reached) = destruct_wait(g);
-    let client_stopped = if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live
-    {
-        retire(g)
-    } else {
-        true
-    };
+    let client_stopped =
+        if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live {
+            retire(g)
+        } else {
+            true
+        };
     ScrubDown {
         client_stopped,
         waited,
         reached,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod unlocked_wait_tests {
+    use super::*;
+    use core::ffi::c_void;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_set_suspend_dma_revoked(revoked: bool);
+    }
+
+    pub(crate) fn set_active(gpu: u32, active: bool) {
+        let g = crate::ga10x::get(gpu).unwrap();
+        g.scrub.state = if active { STATE_ACTIVE } else { STATE_FAILED };
+        if active {
+            g.scrub.channel += 1;
+        }
+    }
+
+    pub(crate) fn complete(gpu: u32) {
+        let g = crate::ga10x::get(gpu).unwrap();
+        g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 8).unwrap();
+    }
+
+    pub(crate) fn with_ring(gpu: u32, run: impl FnOnce()) {
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).unwrap();
+                g.pci = pci;
+                g.sys.open(pci).unwrap();
+                g.sys.alloc_dma_buf(&mut g.scrub.ring, RING_BYTES).unwrap();
+                g.scrub.state = STATE_ACTIVE;
+                g.scrub.channel = 7;
+                g.scrub.last_submit = 8;
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 1).unwrap();
+                run();
+                let g = crate::ga10x::get(gpu).unwrap();
+                g.scrub.free_ring_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                unsafe { fixture_pci_remove(pci) };
+            });
+        });
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn scrub_channel_generation_and_gpu_lifetime_end_the_wait() {
+        const GPU: u32 = 0x7777_00fa;
+        with_ring(GPU, || {
+            let over = crate::gsp_route::scrub_wait_over(GPU, 8, crate::gsp_route::scrub_channel(GPU));
+            assert_eq!(over(), Some(false));
+            crate::ga10x::get(GPU).unwrap().scrub.channel = 8;
+            assert_eq!(
+                over(),
+                Some(true),
+                "new channel already submitted seq 8, but it is unrelated"
+            );
+            let fresh = crate::gsp_route::scrub_wait_over(GPU, 8, crate::gsp_route::scrub_channel(GPU));
+            assert_eq!(fresh(), Some(false));
+            let g = crate::ga10x::get(GPU).unwrap();
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 8).unwrap();
+            assert_eq!(fresh(), Some(true));
+
+            unsafe { fixture_set_suspend_dma_revoked(true) };
+            assert_eq!(fresh(), None, "suspend revoked DMA");
+            unsafe { fixture_set_suspend_dma_revoked(false) };
+
+            unsafe { fixture_pci_remove(crate::ga10x::get(GPU).unwrap().pci) };
+            assert_eq!(
+                fresh(),
+                None,
+                "PCI removal starts before teardown unpublishes the GPU"
+            );
+        });
+        assert!(crate::gsp_route::scrub_wait_over(GPU, 8, crate::gsp_route::scrub_channel(GPU))().is_none());
     }
 }

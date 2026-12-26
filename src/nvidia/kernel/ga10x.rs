@@ -30,7 +30,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    pub(crate) fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -618,6 +618,14 @@ impl Ga10xGpu {
         }
     }
 
+    pub(crate) fn posted_depth(&self) -> u64 {
+        if self.gsp.is_null() {
+            0
+        } else {
+            unsafe { (*self.gsp).posted_depth() }
+        }
+    }
+
     /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
     pub(crate) fn has_posted_events(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
@@ -828,9 +836,31 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        let rpc = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len);
+        if matches!(header, ControlHeader::ModesetDp) {
+            if let Err((errno, published)) = rpc {
+                crate::gsp_route::hw_note64(
+                    b"DP_CTRL RPC error (errno, published, cmd, bytes)\0",
+                    errno as u32 as u64, published as u64, cmd.into(), len as u64,
+                );
+            }
+        }
+        let (res, n) = rpc?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
+        let reply = &b[..n.min(b.len())];
+        let result = rm_control_reply(res, reply, cmd, params, header);
+        if matches!(header, ControlHeader::ModesetProbe) && matches!(result, Ok((_, false))) {
+            modeset_probe_error_fields(res, reply, client, object, cmd, params);
+        }
+        if matches!(header, ControlHeader::ModesetDp) && !matches!(result, Ok((0, true))) {
+            let status = rm_control_status(res, reply).unwrap_or(u32::MAX);
+            let fields = modeset_dp_error_fields(res, reply, client, object, params);
+            crate::gsp_route::hw_note64(
+                b"DP_CTRL GSP (rpc, effective status, bytes, error fields returned)\0",
+                res.into(), status.into(), n as u64, fields as u64,
+            );
+        }
+        result
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -860,6 +890,33 @@ impl Ga10xGpu {
         params: &mut [u8],
     ) -> Result<(u32, bool), (i32, bool)> {
         self.rm_control_with_reply(client, object, cmd, params, ControlHeader::Required)
+    }
+
+    /// Keep a failed probe's status while returning its diagnostic fields to modeset.
+    #[inline(never)]
+    pub(crate) fn rm_modeset_probe_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_with_reply(client, object, cmd, params, ControlHeader::ModesetProbe)
+    }
+
+    /// Only the kernel modeset owner on DispCommon may receive DP training
+    /// error outputs. Keep the staged status and successful-copy bit intact.
+    #[inline(never)]
+    pub(crate) fn rm_modeset_dp_control_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_with_reply(
+            client, object, nv_rs_core::gpu::dp_dsc::NV0073_CMD_DP_CTRL, params,
+            ControlHeader::ModesetDp,
+        )
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
@@ -1066,11 +1123,12 @@ impl Ga10xGpu {
     /// (gpu.c:2187, `NV_ASSERT_OK_OR_RETURN(gpuConstructUserRegisterAccessMap(pGpu))`); so does this: the error is
     /// returned to `boot_rm`, whose caller tears the GPU down. Zero is kept only for a successful zero-size reply.
     #[inline(never)]
-    fn user_register_access_map(&mut self) -> Result<u64, i32> {
+    fn user_register_access_map(&mut self, info: &fw::StaticInfo) -> Result<u64, i32> {
         const CMD: u32 = 0x2080_0a41;
-        const LEN: usize = 20492;
+        // R580 has two 4 KiB arrays; the GMC layout expands the compressed map.
+        let len = if self.gmc() { 20492 } else { 8204 };
         match self
-            .scratch_subdev_control_status(CMD, LEN, |_| {})
+            .scratch_control_status(info.client, info.subdevice, CMD, len, |_| {})
             .map(|b| fw::rd32(b, 0).map(|n| u64::from(n).next_multiple_of(4)))
         {
             Ok(Ok(size)) => {
@@ -1110,8 +1168,19 @@ impl Ga10xGpu {
         len: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<&[u8], SubdevCtrlErr> {
-        let h = RM_CONTROL_HEADER_BYTES;
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        self.scratch_control_status(client, subdev, cmd, len, fill)
+    }
+
+    fn scratch_control_status(
+        &mut self,
+        client: u32,
+        subdev: u32,
+        cmd: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<&[u8], SubdevCtrlErr> {
+        let h = RM_CONTROL_HEADER_BYTES;
         let b = self
             .scratch(h + len)
             .map_err(|_| SubdevCtrlErr::Transport)?;
@@ -1677,7 +1746,19 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let console = unsafe { (*self.gsp).console_mem_size };
+        let mut s = fw::parse_static_info_with_console(&b[..fw::static_info::BYTES], console)
+            .map_err(|_| {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"no usable FB region after console reservation (bytes)\0",
+                    console, 0, 0, 0,
+                );
+                EIO
+            })?;
+        if !self.is_gb20x() {
+            s.pma = Default::default();
+        }
         ga10x_gsp::note(
             self.pci,
             b"static info: FB length, heap base, limit, BAR1 root\0",
@@ -2024,6 +2105,13 @@ impl Ga10xGpu {
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
+        if info.console_clipped {
+            ga10x_gsp::note(
+                self.pci,
+                b"clipped FB regions overlapping boot console (console bytes, heap base, limit, PMA usable)\0",
+                info.console_mem_size, info.heap_base, info.heap_limit, info.pma.usable,
+            );
+        }
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
@@ -2033,6 +2121,13 @@ impl Ga10xGpu {
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
         });
+        let has_pma = info.pma != Default::default();
+        let r580_pma = has_pma && !self.gmc();
+        let r580_access_map = if r580_pma {
+            self.user_register_access_map(&info)?
+        } else {
+            0
+        };
         self.query_gr_buffer_info(&info)?;
         let arch = self.boot_id().arch_family();
         let v3 = arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
@@ -2050,9 +2145,14 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        self.mem.gb20x = self.is_gb20x();
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
-        if self.mem.info.pma != Default::default() {
-            self.mem.access_map = self.user_register_access_map()?;
+        if r580_pma {
+            self.mem.access_map = r580_access_map;
+            self.mem.pma_extra_context =
+                nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
+        } else if has_pma {
+            self.mem.access_map = self.user_register_access_map(&info)?;
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -2075,7 +2175,7 @@ impl Ga10xGpu {
         if self.mem.pma_total() != 0 {
             ga10x_gsp::note(
                 self.pci,
-                b"heap split: stock CPU-RM heap size (GMCAPI release)\0",
+                b"heap split: stock CPU-RM heap size\0",
                 self.mem.pma_total(),
                 0,
                 0,
@@ -3326,7 +3426,39 @@ pub(crate) fn status_to_errno(st: u32) -> i32 {
 enum ControlHeader {
     Optional,
     Required,
+    ModesetDp,
+    ModesetProbe,
     PageDirectory,
+}
+
+/// Preserve just err and retryTimeMs from a complete, matching, failed
+/// DP_CTRL envelope. A transport failure is not an RM parameter reply.
+/// Never pass altered inputs to a possible native NOT_SUPPORTED fallback.
+fn modeset_dp_error_fields(
+    res: u32,
+    reply: &[u8],
+    client: u32,
+    object: u32,
+    params: &mut [u8],
+) -> bool {
+    use nv_rs_core::gpu::{dp_dsc::NV0073_CMD_DP_CTRL, gsp_rpc::RmControlHeader};
+    use nv_rs_core::rmapi::status::NOT_SUPPORTED;
+
+    if res != 0 || params.len() != 28 {
+        return false;
+    }
+    let Ok((hdr, body)) = RmControlHeader::decode(reply) else {
+        return false;
+    };
+    if hdr.client != client || hdr.object != object || hdr.cmd != NV0073_CMD_DP_CTRL
+        || hdr.status == 0 || hdr.status == NOT_SUPPORTED.0 || body.len() != params.len()
+        // subdevice, displayId and DP command identify this attempt. Data is IN/OUT.
+        || !nv_rs_core::le::idx::eq(&body[..12], &params[..12])
+    {
+        return false;
+    }
+    fw::copy(&mut params[0x10..0x18], &body[0x10..0x18]);
+    true
 }
 
 /// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
@@ -3337,6 +3469,43 @@ enum ControlHeader {
 pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     const TIMEOUT: u32 = nv_rs_core::rmapi::status::TIMEOUT.0;
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
+}
+
+/// Keep the request intact for fallback. The connect mask is IN/OUT.
+/// Match instance and flags there, and the first three input words for DP2X.
+fn modeset_probe_error_fields(
+    res: u32,
+    reply: &[u8],
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &mut [u8],
+) {
+    use nv_rs_core::gpu::gsp_rpc::RmControlHeader;
+    use nv_rs_core::rmapi::status::{NOT_READY, NOT_SUPPORTED};
+
+    if res != 0 {
+        return;
+    }
+    let Ok((hdr, body)) = RmControlHeader::decode(reply) else {
+        return;
+    };
+    if hdr.client != client || hdr.object != object || hdr.cmd != cmd
+        || hdr.status == 0 || hdr.status == NOT_SUPPORTED.0 || body.len() != params.len()
+    {
+        return;
+    }
+    match (cmd, params.len()) {
+        (0x0073_0108, 16) if hdr.status == NOT_READY.0
+            && nv_rs_core::le::idx::eq(&body[..8], &params[..8]) => {
+            fw::copy(&mut params[12..16], &body[12..16]);
+        }
+        (0x0073_1383, 24) if nv_rs_core::le::idx::eq(&body[..12], &params[..12]) => {
+            fw::copy(&mut params[12..16], &body[12..16]);
+            fw::copy(&mut params[20..24], &body[20..24]);
+        }
+        _ => {}
+    }
 }
 
 fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
@@ -3357,7 +3526,10 @@ fn rm_control_reply(
         Some(status) => status,
         None => return match header {
             ControlHeader::Optional => Ok((0x40, false)),
-            ControlHeader::Required | ControlHeader::PageDirectory => Err((EIO, true)),
+            ControlHeader::Required | ControlHeader::ModesetDp | ControlHeader::ModesetProbe
+            | ControlHeader::PageDirectory => {
+                Err((EIO, true))
+            }
         },
     };
     if matches!(header, ControlHeader::PageDirectory) && is_ga10x_ambiguous_staged(Ok(status)) {
@@ -3423,6 +3595,12 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
 }
 
+/// The answers of `with_test_rm_replies` once more, for a body that has the GPU only.
+#[cfg(test)]
+pub(crate) fn test_answer_again(g: &mut Ga10xGpu) {
+    unsafe { &mut *g.gsp }.test_answer_again();
+}
+
 #[cfg(test)]
 pub(crate) fn with_two_test_control_gpus<T>(
     gpu_a: u32,
@@ -3458,6 +3636,97 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    #[test]
+    fn modeset_probe_returns_only_outputs_from_a_matching_error() {
+        use nv_rs_core::gpu::gsp_rpc::RmControlHeader;
+        use nv_rs_core::rmapi::status::{NOT_READY, NOT_SUPPORTED};
+
+        for (cmd, size) in [(0x0073_0108, 16usize), (0x0073_1383, 24)] {
+            let input = [0x11u8; 24];
+            let mut body = input;
+            body[12..].fill(0xa5);
+            body[16..20].fill(0x5a);
+            let mut reply = [0u8; RM_CONTROL_HEADER_BYTES + 24];
+            let hdr = RmControlHeader {
+                client: 1, object: 2, cmd, status: NOT_READY.0, params_size: size as u32,
+            };
+            let n = hdr.encode(&body[..size], &mut reply).unwrap();
+            let receive = |res, bytes: &[u8]| {
+                let mut out = input;
+                modeset_probe_error_fields(res, bytes, 1, 2, cmd, &mut out[..size]);
+                out
+            };
+            let mut expected = input;
+            expected[12..16].fill(0xa5);
+            if size == 24 {
+                expected[20..24].fill(0xa5);
+            }
+            assert_eq!(receive(0, &reply[..n]), expected);
+            assert_eq!(receive(1, &reply[..n]), input);
+            assert_eq!(receive(0, &reply[..n - 1]), input);
+            for (off, value) in [
+                (0, 3), (4, 3), (8, 0), (12, 0), (12, NOT_SUPPORTED.0),
+                (16, size as u32 - 1), (RM_CONTROL_HEADER_BYTES, 0),
+            ] {
+                let mut other = reply;
+                fw::wr32(&mut other, off, value).unwrap();
+                assert_eq!(receive(0, &other[..n]), input);
+            }
+        }
+    }
+
+    #[test]
+    fn modeset_dp_failure_retains_only_matching_error_fields() {
+        use nv_rs_core::gpu::{
+            display::display_channels::NV_ERR_GENERIC, dp_dsc::NV0073_CMD_DP_CTRL,
+            gsp_rpc::RmControlHeader,
+        };
+        use nv_rs_core::rmapi::status::NOT_SUPPORTED;
+
+        let mut input = [0u8; 28];
+        fw::wr32(&mut input, 4, 0x800).unwrap();
+        fw::wr32(&mut input, 8, 0x4083).unwrap();
+        fw::wr32(&mut input, 12, 0x1404).unwrap();
+        let mut body = input;
+        fw::wr32(&mut body, 12, 0x0a02).unwrap();
+        fw::wr32(&mut body, 16, 0x80).unwrap();
+        fw::wr32(&mut body, 20, 7).unwrap();
+        fw::wr32(&mut body, 24, 1).unwrap();
+        let mut reply = [0u8; RM_CONTROL_HEADER_BYTES + 28];
+        let hdr = RmControlHeader {
+            client: 1, object: 2, cmd: NV0073_CMD_DP_CTRL,
+            status: NV_ERR_GENERIC, params_size: 28,
+        };
+        hdr.encode(&body, &mut reply).unwrap();
+        let mut params = input;
+        let result = rm_control_reply(0, &reply, hdr.cmd, &mut params, ControlHeader::ModesetDp);
+        assert_eq!(result, Ok((0xffff, false)));
+        assert_eq!(params, input);
+        assert!(modeset_dp_error_fields(0, &reply, 1, 2, &mut params));
+        assert_eq!(&params[..16], &input[..16]);
+        assert_eq!(&params[16..24], &body[16..24]);
+        assert_eq!(&params[24..], &input[24..]);
+
+        let reject = |res, bytes: &[u8]| {
+            let mut out = input;
+            assert!(!modeset_dp_error_fields(res, bytes, 1, 2, &mut out));
+            assert_eq!(out, input);
+        };
+        reject(0xffff, &reply);
+        for n in 0..reply.len() {
+            reject(0, &reply[..n]);
+        }
+        for (off, value) in [
+            (0, 3), (4, 4), (8, 0x0073_1341), (12, 0), (12, NOT_SUPPORTED.0),
+            (16, 27), (16, 29), (RM_CONTROL_HEADER_BYTES + 4, 0x400),
+            (RM_CONTROL_HEADER_BYTES + 8, 0x83),
+        ] {
+            let mut foreign = reply;
+            fw::wr32(&mut foreign, off, value).unwrap();
+            reject(0, &foreign);
+        }
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

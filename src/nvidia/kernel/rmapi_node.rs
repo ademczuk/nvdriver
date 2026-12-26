@@ -13,7 +13,7 @@ pub(crate) mod memory_os;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
-use memory_os::KernelOs;
+use memory_os::{KernelOs, KernelOsProvider, SysmemPlan};
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
@@ -425,6 +425,10 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_scrub_pause(us: u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_scrub_timeout(gpu: u32, seq: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -5342,6 +5346,30 @@ unsafe fn live_rmapi_node_mut<'a>() -> Option<&'a mut Node> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_lt_dma_epoch(epoch: u64) {
+    nv_rs_core::rmapi::memory::set_dma_epoch(epoch);
+}
+
+/// # Safety
+/// Caller holds the RM mutex and supplies four writable u64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_lt_dma_snapshot(epoch: u64, out: *mut [u64; 4]) {
+    if let Some(node) = unsafe { live_rmapi_node_mut() } {
+        unsafe { out.write(node.classes.memory.take_dma_counts(epoch)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_set_semsurf_keep(enabled: bool) {
+    gpu::set_semsurf_keep(enabled);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_semsurf_keep() -> bool {
+    gpu::semsurf_keep()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_rmapi_state_size() -> usize {
     mem::size_of::<Node>()
 }
@@ -5404,13 +5432,32 @@ pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
+fn lock_times_map_counts_reach_c_in_order() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let memory = unsafe { &mut (*node.node).classes.memory };
+    for page in 1..=5u64 {
+        if page == 3 {
+            nv_rs_lt_dma_epoch(65);
+        }
+        assert!(memory.record_dma_va(1, 0, 2, 3, page << 20, 0x1000, true));
+    }
+    assert!(matches!(memory.take_dma_va(1, 0, 2, 3, 1 << 20, 0), Ok(Some(_))));
+    let mut out = [0u64; 4];
+    unsafe { nv_rs_lt_dma_snapshot(65, &mut out) };
+    nv_rs_lt_dma_epoch(0);
+    assert_eq!(out, [4, 5, 3, 1]);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
 fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     const GPU_ID: u32 = 0xec00_0111;
     let _lock = lock_test_engine_pool();
     let node = test_rmapi_node();
     let engines = test_engine_pool();
     unsafe { (&mut *engines).set_test_unmap_recovery(GPU_ID) };
-    let result = unsafe { nv_rs_rmapi_close(node.node, CLOSE_SHUTDOWN_OWNER) };
+    let result = unsafe { nv_rs_rmapi_close(node.node, CLOSE_SHUTDOWN_OWNER, ptr::null_mut()) };
     assert_eq!(result, EBUSY);
     assert_eq!(unsafe { RMAPI_NODE_PTR }, node.node);
     assert!(unsafe { (&*engines).has_retained_recovery(GPU_ID) });
@@ -5722,7 +5769,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
 
     // Close OWNER_CLOSING while OWNER_EVENT_DEST stays open; interrupt arrives mid-teardown.
     crate::gsp_route::test_set_close_hook(Some(mid_teardown_irq_hook));
-    let freed = unsafe { nv_rs_rmapi_close(test_node.node, OWNER_CLOSING) };
+    let freed = unsafe { nv_rs_rmapi_close(test_node.node, OWNER_CLOSING, ptr::null_mut()) };
     crate::gsp_route::test_set_close_hook(None);
 
     assert_eq!(freed, 1);
@@ -5767,7 +5814,7 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
     crate::gsp_route::sync_fast_nonstall_table(unsafe { &*raw });
     assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
 
-    let result = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
+    let result = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER, ptr::null_mut()) };
     assert_eq!(result, 0);
     assert!(!unsafe { nv_rs_test_fast_nonstall_is_ready() });
 
@@ -6921,8 +6968,15 @@ struct FastNonstallSyncGuard(*const Node);
 #[cfg(not(nv_rs_edu_guest))]
 impl FastNonstallSyncGuard {
     #[inline]
-    fn enter(node: *const Node, escape: u32, top: &[u8]) -> Self {
-        if nv_rs_core::rmapi::event::fast_nonstall_may_mutate(escape, top) {
+    fn needs_invalidation(escape: u32, top: &[u8], unlock_scrub: bool) -> bool {
+        // Only unlocked scrub waits need to keep the snapshot live across video allocations.
+        (!unlock_scrub && escape == nv_rs_core::rmapi::escape::RM_ALLOC)
+            || nv_rs_core::rmapi::event::fast_nonstall_may_mutate(escape, top)
+    }
+
+    #[inline]
+    fn enter(node: *const Node, escape: u32, top: &[u8], unlock_scrub: bool) -> Self {
+        if Self::needs_invalidation(escape, top, unlock_scrub) {
             crate::gsp_route::invalidate_fast_nonstall_table();
         }
         Self(node)
@@ -7059,7 +7113,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             control_node,
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
+        let _fast_sync_guard = FastNonstallSyncGuard::enter(node, escape, top, false);
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
             Step::Finish(_) => return,
             Step::Copy { address, len } => (address as *mut u8, len),
@@ -7206,14 +7260,343 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     }
 }
 
-/// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
-/// copy to user memory and `write_count` their number.
+/// Zero a stack buffer one volatile byte at a time. An array literal or
+/// `copy_from_slice` would become a memset or memcpy call, which the Rust object must not make.
+fn zeroed_scratch<const N: usize>(slot: &mut mem::MaybeUninit<[u8; N]>) -> &mut [u8; N] {
+    let bytes = slot.as_mut_ptr().cast::<u8>();
+    for i in 0..N {
+        // SAFETY: i < N stays inside the exclusively borrowed slot.
+        unsafe { ptr::write_volatile(bytes.add(i), 0) };
+    }
+    // SAFETY: every byte was initialized above.
+    unsafe { slot.assume_init_mut() }
+}
+
+/// Preflight a userspace system allocation through the ordinary dispatch and
+/// constructor, using scratch replies and a provider that stops at alloc_pages.
 ///
 /// # Safety
+/// The node mutex is held. The buffers are the ioctl's private copies and
+/// `plan` points to a writable, zero-initialized plan.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_plan_sysmem(
+    node: *mut Node,
+    owner: u64,
+    admin: bool,
+    control_node: bool,
+    escape: u32,
+    top: *mut u8,
+    top_length: usize,
+    params: *mut u8,
+    params_length: usize,
+    plan: *mut SysmemPlan,
+) {
+    use nv_rs_core::le::idx::{copy, u32 as word};
+    use nv_rs_core::rmapi::memory::{CLASS_SYSTEM, PARAMS};
+
+    unsafe {
+        if !valid(node) || params_length > PARAMS || top_length > 0xb8 {
+            return;
+        }
+        let top = block(top, top_length);
+        let is_sysmem = match (escape, top.len()) {
+            (0x27, 0x38) | (0x2b, 0x20 | 0x30) => word(top, 12) == CLASS_SYSTEM,
+            (0x4a, 0xb8) => {
+                let attr = match word(top, 8) {
+                    2 | 14 => 0x38,
+                    6 => 0x40,
+                    _ => return,
+                };
+                word(top, 0x34) & 0x0008_0000 == 0 && (word(top, attr) >> 25) & 3 != 0
+            }
+            _ => false,
+        };
+        if !is_sysmem {
+            return;
+        }
+        let mut scratch_top = mem::MaybeUninit::<[u8; 0xb8]>::uninit();
+        let mut scratch_params = mem::MaybeUninit::<[u8; PARAMS]>::uninit();
+        let scratch_top = zeroed_scratch(&mut scratch_top);
+        let scratch_params = zeroed_scratch(&mut scratch_params);
+        copy(&mut scratch_top[..top_length], top);
+        copy(
+            &mut scratch_params[..params_length],
+            block(params, params_length),
+        );
+        let call = Call {
+            caller: Caller {
+                owner,
+                admin,
+                pid: 0,
+                gpu_access: 0,
+                pinned: false,
+            },
+            escape,
+            control_node,
+        };
+        (&mut *node).execute_full(
+            &mut KernelOsProvider::Preview(&mut *plan),
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            &call,
+            &mut scratch_top[..top_length],
+            &mut scratch_params[..params_length],
+            &mut [],
+            &mut UserWrites::default(),
+        );
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn sysmem_preflight_checks_owner_and_leaves_the_handle_unallocated() {
+    use nv_rs_core::le::idx::u32 as word;
+    use nv_rs_core::rmapi::{channel::NoEngine, memory};
+
+    let _lock = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu = RmapiGpu {
+        domain: 1,
+        bus: 0,
+        slot: 0,
+        function: 0,
+        reserved: 0,
+        vendor: 0x10de,
+        device: 0x2204,
+        irq: 0,
+        bar0: 0x1000_0000,
+        bar0_size: 0x0100_0000,
+        bar1: 0x2000_0000,
+        bar1_size: 0x1000_0000,
+        bar2: 0,
+        bar2_size: 0,
+        subsystem_vendor: 0x10de,
+        subsystem: 0x2204,
+        revision: 0xa1,
+        boot0: 0x1720_00a1,
+        pci_class: 0x0300_00,
+    };
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu) }, 0);
+    unsafe { (*test_node.node).gpu_open(0).unwrap() };
+    const OWNER: u64 = 123;
+    const CLIENT: u32 = 0xcafe_0001;
+    const DEVICE: u32 = 0xcafe_0002;
+    const MEMORY: u32 = 0xcafe_0003;
+    let packet = |parent: u32, handle: u32, class: u32, param: bool| {
+        let mut top = [0; 0x30];
+        for (i, value) in [CLIENT, parent, handle, class, u32::from(param)].iter().enumerate() {
+            top[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        top
+    };
+    let execute = |top: &mut [u8], params: &mut [u8]| unsafe {
+        let rc = (&mut *test_node.node).execute_full(
+            &mut memory::NoOs,
+            &mut NoEngine,
+            &Call {
+                caller: Caller {
+                    owner: OWNER,
+                    pid: 0,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                },
+                escape: 0x2b,
+                control_node: true,
+            },
+            top,
+            params,
+            &mut [],
+            &mut UserWrites::default(),
+        );
+        assert_eq!((rc, word(top, 40)), (0, 0));
+    };
+    execute(&mut packet(0, CLIENT, 0x41, false), &mut []);
+    let mut device = [0; 56];
+    device[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+    device[48] = 2;
+    execute(&mut packet(CLIENT, DEVICE, 0x80, true), &mut device);
+
+    let top = packet(DEVICE, MEMORY, memory::CLASS_SYSTEM, true);
+    let mut params = [0; memory::PARAMS];
+    params[..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+    params[24..28].copy_from_slice(&(1u32 << 25 | 1 << 27 | 1 << 29).to_le_bytes());
+    params[64..72].copy_from_slice(&(64u64 << 20).to_le_bytes());
+    let preview = |owner, control, escape, top: &[u8], params: &[u8]| {
+        let (mut top_copy, mut params_copy) = (top.to_vec(), params.to_vec());
+        let mut plan = SysmemPlan::default();
+        unsafe {
+            nv_rs_rmapi_plan_sysmem(
+                test_node.node,
+                owner,
+                false,
+                control,
+                escape,
+                top_copy.as_mut_ptr(),
+                top_copy.len(),
+                params_copy.as_mut_ptr(),
+                params_copy.len(),
+                &mut plan,
+            );
+        }
+        assert_eq!((top_copy.as_slice(), params_copy.as_slice()), (top, params));
+        plan
+    };
+    let mut legacy = [0; 0x38];
+    legacy[..16].copy_from_slice(&top[..16]);
+    legacy[16..20].copy_from_slice(&(1u32 << 4 | 1 << 12 | 1 << 30).to_le_bytes());
+    legacy[32..40].copy_from_slice(&((64u64 << 20) - 1).to_le_bytes());
+    let mut heap = [0; 0xb8];
+    heap[..8].copy_from_slice(&top[..8]);
+    heap[8..12].copy_from_slice(&2u32.to_le_bytes());
+    heap[0x28..0x2c].copy_from_slice(&params[..4]);
+    heap[0x2c..0x30].copy_from_slice(&MEMORY.to_le_bytes());
+    heap[0x34..0x38].copy_from_slice(&0x4000u32.to_le_bytes());
+    heap[0x38..0x3c].copy_from_slice(&params[24..28]);
+    heap[0x58..0x60].copy_from_slice(&params[64..72]);
+    for (control, escape, packet, input) in [
+        (true, 0x2b, &top[..], &params[..]),
+        (false, 0x27, &legacy[..], &[][..]),
+        (true, 0x4a, &heap[..], &[][..]),
+    ] {
+        assert_eq!(preview(OWNER + 1, control, escape, packet, input).count, 0);
+        let plan = preview(OWNER, control, escape, packet, input);
+        assert_eq!(
+            (plan.count, plan.page, plan.cache, plan.contiguous),
+            (16384, 4096, 0, false),
+            "escape {escape:#x}"
+        );
+    }
+    assert_eq!(preview(OWNER, true, 0x2b, &top, &params).count, 16384);
+    assert!(unsafe { (*test_node.node).server.object(CLIENT, MEMORY).is_none() });
+    let caller = Caller {
+        owner: OWNER,
+        pid: 0,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    assert_eq!(
+        unsafe {
+            (*test_node.node).server.insert_gsp_mirror(
+                &caller,
+                CLIENT,
+                DEVICE,
+                MEMORY,
+                memory::CLASS_SYSTEM,
+            )
+        },
+        nv_rs_core::rmapi::status::OK
+    );
+    assert_eq!(preview(OWNER, true, 0x2b, &top, &params).count, 0);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[path = "rmapi_scrub_wait_tests.rs"]
+mod rmapi_scrub_wait_tests;
+
+/// Only the user class 0x40 constructor can defer. It leaves the parameter block and
+/// object table alone when it asks for a scrub. Each run gets a fresh allocator view.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn execute_with_scrub_wait(
+    node: *mut Node,
+    enabled: bool,
+    top: &mut [u8],
+    mut run: impl FnMut(&mut [u8]) -> i32,
+    mut wait: impl FnMut(u32, u32, u64, &dyn Fn() -> bool) -> bool,
+) -> i32 {
+    use crate::ga10x_gsp::now_ns;
+    use crate::ga10x_scrub::SCRUB_TIMEOUT_US;
+    use nv_rs_core::le::idx::{copy, u32 as word};
+    use nv_rs_core::rmapi::{gpu::ScrubWait, memory::CLASS_VIDEO};
+
+    if !enabled || !matches!(top.len(), 32 | 48) || word(top, 12) != CLASS_VIDEO {
+        return run(top);
+    }
+    let mut saved = mem::MaybeUninit::<[u8; 48]>::uninit();
+    let saved = zeroed_scratch(&mut saved);
+    copy(&mut saved[..top.len()], top);
+    let (client, parent, handle) = (word(top, 0), word(top, 4), word(top, 8));
+    // SAFETY: the ioctl owns its buffers. The node stays live and is only accessed with
+    // the mutex held. `run` releases all its borrows before `wait` can drop the mutex.
+    unsafe {
+        let parent_id = move || (*node).server.resource_instance_id(client, parent);
+        let Some(instance) = parent_id() else {
+            return run(top);
+        };
+        let still_live = || parent_id() == Some(instance);
+        let mut first_wait = None;
+        loop {
+            // After 2 s of competing with other allocations, let one run keep the mutex.
+            if first_wait.is_none_or(|at| now_ns().saturating_sub(at) < SCRUB_TIMEOUT_US * 1000) {
+                (*node).classes.scrub_wait = ScrubWait::Outside;
+            }
+            let result = run(top);
+            let ScrubWait::Owed { gpu, seq, channel } = mem::take(&mut (*node).classes.scrub_wait) else {
+                return result;
+            };
+            first_wait.get_or_insert_with(now_ns);
+            let cursor = (*node).server.handle_cursor(client);
+            if !wait(gpu, seq, channel, &still_live) || !still_live() {
+                return result;
+            }
+            if handle == 0
+                && let Some(cursor) = cursor
+            {
+                (*node)
+                    .server
+                    .take_back_handle(client, word(top, 8), cursor);
+            }
+            copy(top, &saved[..top.len()]);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn wait_for_video_scrub(
+    gpu: u32,
+    seq: u32,
+    still_live: &dyn Fn() -> bool,
+    over: impl Fn() -> Option<bool>,
+) -> bool {
+    use crate::ga10x_gsp::now_ns;
+    use crate::ga10x_scrub::SCRUB_TIMEOUT_US;
+
+    let start = now_ns();
+    let mut us = 25;
+    loop {
+        if !still_live() {
+            return false;
+        }
+        let Some(done) = over() else {
+            return false;
+        };
+        if done {
+            return true;
+        }
+        if now_ns().saturating_sub(start) >= SCRUB_TIMEOUT_US * 1000 {
+            unsafe { nv_rs_rmapi_scrub_timeout(gpu, seq) };
+            return false;
+        }
+        if !unsafe { nv_rs_rmapi_scrub_pause(us) } {
+            return false;
+        }
+        us = (us * 2).min(200);
+    }
+}
+
+/// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
+/// copy to user memory and `write_count` their number. With `unlock_scrub`, a user VRAM
+/// allocation may drop the node mutex briefly. It returns with the mutex held.
+///
+/// # Safety
+/// With `unlock_scrub`, the ioctl must hold the node mutex once and no other lock or node
+/// reference. The open file keeps the module and node storage alive over each pause.
 /// As for `nv_rs_rmapi_prepare`; `params` holds the `params_length` bytes that call asked
 /// for; `nested` holds `nested_length` bytes when `nv_rs_rmapi_nested_plan` returned 1;
 /// `writes` has room for three entries. A non-null `os_desc` points to the ioctl's
 /// exclusively borrowed pin slot.
+/// `sysmem` is null or points to the caller's exclusively borrowed C scope.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_execute(
     node: *mut Node,
@@ -7232,8 +7615,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     writes: *mut RmapiWrite,
     write_count: *mut u32,
     os_desc: *mut OsDescPin,
+    unlock_scrub: bool,
     build_major: *mut u32,
+    sysmem: *mut core::ffi::c_void,
 ) -> i32 {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = unlock_scrub;
     unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
@@ -7331,7 +7718,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
+        let _fast_sync_guard = FastNonstallSyncGuard::enter(node, escape, top, unlock_scrub);
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
@@ -7539,16 +7926,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full_with_file_owner(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            &call,
-            file_owner,
+        let value = execute_with_scrub_wait(
+            node,
+            unlock_scrub && escape == nv_rs_core::rmapi::escape::RM_ALLOC,
             top,
-            block(params, params_length),
-            block(nested, nested_length),
-            &mut pending,
-            os_desc.as_mut(),
+            |top| {
+                (&mut *node).execute_full_with_file_owner(
+                    &mut KernelOsProvider::for_ioctl(sysmem),
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    &call,
+                    file_owner,
+                    top,
+                    block(params, params_length),
+                    block(nested, nested_length),
+                    &mut pending,
+                    os_desc.as_mut(),
+                )
+            },
+            |gpu, seq, channel, live| {
+                wait_for_video_scrub(gpu, seq, live, crate::gsp_route::scrub_wait_over(gpu, seq, channel))
+            },
         );
         #[cfg(not(nv_rs_edu_guest))]
         let local_interleave_eff = if let Some((eff_level, orig)) = local_interleave_req {
@@ -7825,7 +8222,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(nv_rs_edu_guest)]
         let value = (&mut *node).execute_full_with_file_owner(
-            &mut KernelOs,
+            &mut KernelOsProvider::for_ioctl(sysmem),
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,
             file_owner,
@@ -7919,8 +8316,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
 /// # Safety
 /// For a file close, the caller holds the node mutex. For CLOSE_SHUTDOWN_OWNER,
 /// node exit has exclusive access to the initialized node and holds neither lock.
+/// `sysmem` is null or points to the caller's exclusively borrowed C scope.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_close(
+    node: *mut Node,
+    owner: u64,
+    sysmem: *mut core::ffi::c_void,
+) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -7956,7 +8358,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
             let freed = (&mut *node).close_full(
-                &mut KernelOs,
+                &mut KernelOsProvider::for_ioctl(sysmem),
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
@@ -7969,7 +8371,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            (&mut *node).close_with(&mut KernelOs, owner) as i32
+            (&mut *node).close_with(&mut KernelOsProvider::for_ioctl(sysmem), owner) as i32
         }
     }
 }
@@ -8538,8 +8940,13 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
 ///
 /// # Safety
 /// As for `nv_rs_rmapi_gpu_open`.
+/// `sysmem` is null or points to the caller's exclusively borrowed C scope.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(
+    node: *mut Node,
+    minor: u32,
+    sysmem: *mut core::ffi::c_void,
+) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -8561,12 +8968,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         }
         #[cfg(not(nv_rs_edu_guest))]
         let freed = (&mut *node).gpu_release_full(
-            &mut KernelOs,
+            &mut KernelOsProvider::for_ioctl(sysmem),
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             minor,
         ) as i32;
         #[cfg(nv_rs_edu_guest)]
-        let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
+        let freed = (&mut *node).gpu_release_with(&mut KernelOsProvider::for_ioctl(sysmem), minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]
         let retired_gpu = if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
             if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {

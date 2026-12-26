@@ -28,6 +28,10 @@ pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
 /// Generated resource handles: RsClient+0xa0 (start) and +0xa4 (count).
 pub const RESOURCE_HANDLE_BASE: u32 = 0xcaf0_0000;
 pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
+
+const fn picked_handle(generator: u32) -> u32 {
+    RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT
+}
 /// Range a caller may not choose handles from: RsClient+0xa8..=+0xb0, set by the RmClient
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
@@ -128,6 +132,10 @@ pub const INTERNAL_PER_REQUEST: usize = 8;
 /// Class-specific behaviour behind the resource server. A constructor runs after every
 /// server check has passed and the handle has been assigned.
 pub trait Objects {
+    fn system_alloc_preview(&self) -> bool {
+        false
+    }
+
     fn construct(
         &mut self,
         object: &ObjectRef,
@@ -1389,11 +1397,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// `_nv019538rm` (clientGenResourceHandle).
     fn generate_resource_handle(&mut self, slot: usize) -> Result<u32, NvStatus> {
+        self.resource_handle(slot, true)
+    }
+
+    fn resource_handle(&mut self, slot: usize, advance: bool) -> Result<u32, NvStatus> {
         let client = self.clients[slot].expect("client slot is live");
         let mut generator = client.generator;
         let mut first = None;
         let result = loop {
-            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
+            let handle = picked_handle(generator);
             generator = generator.wrapping_add(1);
             if !self.object_exists(client.handle, handle) {
                 break Ok(handle);
@@ -1404,10 +1416,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Some(_) => {}
             }
         };
-        if let Some(entry) = self.clients[slot].as_mut() {
-            entry.generator = generator;
+        if advance {
+            if let Some(entry) = self.clients[slot].as_mut() {
+                entry.generator = generator;
+            }
         }
         result
+    }
+
+    pub fn handle_cursor(&self, client: u32) -> Option<u32> {
+        self.clients[self.client_slot(client)?].map(|entry| entry.generator)
+    }
+
+    /// Reuse a failed allocation's generated handle if this client has issued no later handle.
+    pub fn take_back_handle(&mut self, client: u32, handle: u32, cursor: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            let last = entry.generator.wrapping_sub(1);
+            if entry.generator == cursor && picked_handle(last) == handle {
+                entry.generator = last;
+            }
+        }
     }
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
@@ -1423,6 +1454,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         params: &mut [u8],
         objects: &mut O,
     ) -> NvStatus {
+        let preview = objects.system_alloc_preview();
+        if preview && request.class != super::memory::CLASS_SYSTEM {
+            return status::NOT_SUPPORTED;
+        }
         // serverAllocApiCopyIn (_nv056291rm): class and parameter rules come first.
         let expected = match abi::parameter_size(request.class, pointer_nonnull) {
             Ok(size) => size as usize,
@@ -1503,7 +1538,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         // clientAssignResourceHandle (_nv019503rm).
         let handle = if request.new == 0 {
-            match self.generate_resource_handle(client_slot) {
+            match self.resource_handle(client_slot, !preview) {
                 Ok(handle) => handle,
                 Err(status) => return status,
             }
@@ -1519,8 +1554,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             request.new
         };
         request.new = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
-            return status::INSUFFICIENT_RESOURCES;
+        let slot = if preview {
+            if !self.resources.has_room() {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            None
+        } else {
+            let Some(slot) = self.resources.alloc_slot() else {
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            Some(slot)
         };
         let resource = Resource {
             instance_id: 0,
@@ -1573,7 +1616,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             let mut tries = 0;
             let found = loop {
-                let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
+                let candidate = picked_handle(generator.get());
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
                     || if res_index.is_active() {
@@ -1610,6 +1653,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal: &internal,
         };
         let constructed = objects.construct(&resource.object(), descriptor, params, &scope);
+        // The preview stops at OsMemory::alloc_pages without publishing a resource.
+        let Some(slot) = slot else {
+            return status::NOT_SUPPORTED;
+        };
         let (generator, pending, count) = (generator.get(), pending.get(), count.get());
         if let Some(entry) = self.clients[client_slot].as_mut() {
             entry.generator = generator;

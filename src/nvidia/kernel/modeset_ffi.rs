@@ -18,6 +18,21 @@ use nv_rs_core::gpu::display::{
     NvModesetSystemInfo, NV_MAX_GPUS, NV_MODESET_VERSION_STRING,
 };
 
+#[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+unsafe extern "C" {
+    fn nv_rs_lt_tag(kind: u32, number: u32);
+    fn nv_rs_lt_owned() -> bool;
+}
+
+// Use the original G locations as public operation numbers, never object IDs.
+#[inline]
+fn note_kms_turn(_site: u32) {
+    #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+    unsafe {
+        nv_rs_lt_tag(8, _site);
+    }
+}
+
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
@@ -195,6 +210,7 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
 
         let gpu_id_opt = {
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(197);
             crate::rmapi_node::query_object_gpu_id(h_client, h_device)
         };
 
@@ -235,6 +251,7 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
             #[cfg(not(nv_rs_edu_guest))]
             {
                 let _node_guard = RmapiNodeLockGuard::acquire();
+                note_kms_turn(237);
                 if let Some(g) = crate::ga10x::get(gpu_id) {
                     crate::ga10x_events::set_vblank_intr(g, head, true);
                     crate::ga10x_events::arm(g);
@@ -256,6 +273,7 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
             if let Some((_, rem_gpu, rem_head)) = removed {
                 if !any_vblank_listener(rem_gpu, rem_head) {
                     let _node_guard = RmapiNodeLockGuard::acquire();
+                    note_kms_turn(258);
                     if let Some(g) = crate::ga10x::get(rem_gpu) {
                         crate::ga10x_events::set_vblank_intr(g, rem_head, false);
                     }
@@ -398,6 +416,8 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
 }
 
 /// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// Hotplug takes (user data, changed mask, plug mask without unplug bits).
+/// Other callbacks take (user data, head).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -427,6 +447,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
         if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(429);
             if let Some(g) = crate::ga10x::get(gpu_id) {
                 if ev == DispIrqEventKind::Vblank {
                     crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
@@ -454,6 +475,7 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
                         && !any_vblank_listener(cb.gpu_id, cb.head_or_dpy_mask)
                     {
                         let _node_guard = RmapiNodeLockGuard::acquire();
+                        note_kms_turn(456);
                         if let Some(g) = crate::ga10x::get(cb.gpu_id) {
                             crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
                         }
@@ -584,11 +606,27 @@ unsafe fn dispatch_irq_locked(
             }
             drop(guard);
         }
+        // A hotplug listener receives all changed displays, including unplug-only posts.
+        let callback_arg = if ev == DispIrqEventKind::Hotplug {
+            head_or_dpy | extra_unplug_mask
+        } else {
+            head_or_dpy
+        };
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                if ev == DispIrqEventKind::Hotplug {
+                    let cb: extern "C" fn(usize, u32, u32) =
+                        core::mem::transmute(batch[i].callback_fn);
+                    cb(
+                        batch[i].user_data,
+                        callback_arg,
+                        head_or_dpy & !extra_unplug_mask,
+                    );
+                } else {
+                    let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
+                    cb(batch[i].user_data, callback_arg);
+                }
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -704,6 +742,10 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
         let duplicate = {
             let _node_guard = RmapiNodeLockGuard::acquire();
+            #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+            {
+                nv_rs_lt_tag(7, h_class);
+            }
             crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
         };
         if duplicate {
@@ -786,6 +828,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         let hw_facts = {
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(788);
             crate::rmapi_node::query_gpu_hw_facts(gpu_id)
         };
         let Some((boot0, opt_display_fuse, bar0, bar0_size, bar1, bar1_size, uses_gsp)) = hw_facts
@@ -996,6 +1039,17 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
+        #[cfg(all(not(test), not(feature = "host"), not(nv_rs_edu_guest)))]
+        {
+            if nv_rs_lt_owned() {
+                    let (kind, number) = match RmKernelOp::from_u32(op_raw) {
+                    Some(RmKernelOp::Control) => (6, core::ptr::read_unaligned(ops_cmd.cast::<u8>().add(16).cast::<u32>())),
+                    Some(RmKernelOp::Alloc) => (7, core::ptr::read_unaligned(ops_cmd.cast::<u8>().add(20).cast::<u32>())),
+                    _ => (5, op_raw),
+                };
+                nv_rs_lt_tag(kind, number);
+            }
+        }
         // Unpublish any lock-decoupled `0x00da` fast entry and drain its in-flight
         // pins BEFORE RM frees the handle or its client root (both GA10x and GV100).
         #[cfg(not(nv_rs_edu_guest))]
@@ -1072,6 +1126,7 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1074);
             crate::rmapi_node::modeset_vram_alloc(gpu_id, size, align, flags, &mut *out)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1104,6 +1159,7 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1106);
         crate::rmapi_node::modeset_vram_free(gpu_id, token);
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1129,6 +1185,7 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1131);
             crate::rmapi_node::modeset_vram_bar1_info(
                 gpu_id,
                 vram_offset,
@@ -1168,6 +1225,7 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1170);
             crate::rmapi_node::modeset_bar1_map(
                 gpu_id,
                 vram_offset,
@@ -1196,6 +1254,7 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1198);
         crate::rmapi_node::modeset_bar1_unmap(gpu_id, cookie);
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1222,6 +1281,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1224);
             crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut *out)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1259,6 +1319,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1261);
             crate::rmapi_node::acquire_modeset_rm_sysmem_pages(
                 h_client,
                 h_memory,
@@ -1300,6 +1361,7 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
+            note_kms_turn(1302);
             crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1333,6 +1395,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1335);
         let rc = crate::gsp_route::modeset_gsp_register_mem(
             gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
         );
@@ -1380,6 +1443,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1382);
         crate::gsp_route::modeset_gsp_alloc_ctxdma(
             gpu_id,
             h_client,
@@ -1425,6 +1489,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1427);
         crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1453,6 +1518,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        note_kms_turn(1455);
         crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance)
     }
     #[cfg(nv_rs_edu_guest)]

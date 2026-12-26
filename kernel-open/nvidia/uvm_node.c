@@ -653,7 +653,7 @@ struct nv_rs_uvm_handle {
     void *state;
 };
 
-static int nv_rs_uvm_open(struct inode *inode, struct file *file)
+static int nv_rs_uvm_open_inner(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
     int err;
@@ -681,6 +681,18 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     return 0;
 }
 
+static int nv_rs_uvm_open(struct inode *inode, struct file *file)
+{
+    int err;
+
+    if (!nv_rs_sleep_get())
+        return -EBUSY;
+    err = nv_rs_uvm_open_inner(inode, file);
+    if (err)
+        nv_rs_sleep_put();
+    return err;
+}
+
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
@@ -694,6 +706,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     nv_rs_rmapi_node_unlock();
     kvfree(handle->state);
     kfree(handle);
+    nv_rs_sleep_put();
     return 0;
 }
 

@@ -92,8 +92,7 @@ pub(crate) mod set {
 /// Little-endian accessors that index the slice directly, so an offset past the end panics
 /// (a `UD2` in the kernel build) exactly like the open-coded `bytes[off]` reads they replace.
 /// Use these where the caller has already sized the buffer and a short one is a driver bug;
-/// use the zero-fill readers above for untrusted data. The copy and zero loops go byte by byte
-/// through `black_box` so the kernel object never calls `memcpy`/`memset`.
+/// use the zero-fill readers above for untrusted data.
 pub mod idx {
     /// Read a `u16` at `off`.
     #[inline]
@@ -178,14 +177,19 @@ pub mod idx {
         true
     }
 
-    /// Copy `min(dst.len(), src.len())` bytes from the start of `src` to the start of `dst`.
-    #[inline]
+    /// Copy the shorter slice's length in native words and an exact byte tail.
+    /// For ordinary memory at any alignment. An opaque zero prevents a memcpy libcall.
+    #[inline(never)]
     pub fn copy(dst: &mut [u8], src: &[u8]) {
         let n = dst.len().min(src.len());
-        let mut i = 0usize;
-        while i < n {
-            dst[i] = core::hint::black_box(src[i]);
-            i += 1;
+        let zero = core::hint::black_box(0u64);
+        let (dst_words, dst_tail) = dst[..n].as_chunks_mut::<8>();
+        let (src_words, src_tail) = src[..n].as_chunks::<8>();
+        for (d, s) in dst_words.iter_mut().zip(src_words) {
+            *d = (u64::from_ne_bytes(*s) ^ zero).to_ne_bytes();
+        }
+        for (d, s) in dst_tail.iter_mut().zip(src_tail) {
+            *d = *s ^ zero as u8;
         }
     }
 
@@ -210,13 +214,17 @@ pub mod idx {
         }
     }
 
-    /// Zero every byte of `dst`.
-    #[inline]
+    /// Zero ordinary memory in native words and an exact byte tail, at any alignment.
+    /// Opaque values keep both loops from becoming memset calls.
+    #[inline(never)]
     pub fn zero(dst: &mut [u8]) {
-        let mut i = 0usize;
-        while i < dst.len() {
-            dst[i] = core::hint::black_box(0);
-            i += 1;
+        let zero = core::hint::black_box(0u64).to_ne_bytes();
+        let (words, tail) = dst.as_chunks_mut::<8>();
+        for word in words {
+            *word = zero;
+        }
+        for byte in tail {
+            *byte = core::hint::black_box(0);
         }
     }
 }

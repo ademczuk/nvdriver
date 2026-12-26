@@ -81,6 +81,17 @@ static void nv_rs_pci_set_saved_rebar_size(struct resource *saved, int size)
     saved->end = saved->start + ((resource_size_t)1 << (size + 20)) - 1;
 }
 
+static bool pte_write_runs;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+module_param(pte_write_runs, bool, 0444);
+MODULE_PARM_DESC(pte_write_runs, "Group MMU v3 BAR1 leaf replacements by page table (default off)");
+#endif
+
+bool nv_rs_pci_pte_write_runs(void)
+{
+    return pte_write_runs;
+}
+
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
@@ -1661,6 +1672,28 @@ void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
 #endif
 }
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+static bool pte_large_vram;
+module_param(pte_large_vram, bool, 0444);
+MODULE_PARM_DESC(pte_large_vram, "Allow 2 MiB MMU v3 leaves for aligned local VRAM on GB20x (default off)");
+#endif
+
+bool nv_rs_pci_pte_large_vram(void)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    return pte_large_vram;
+#else
+    return false;
+#endif
+}
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+static bool bar1_readq;
+module_param(bar1_readq, bool, 0444);
+MODULE_PARM_DESC(bar1_readq, "Use readq for aligned BAR1 page-table reads (default off)");
+#endif
+
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 {
     if (!p || !value || (rel_off & 7)) return -EINVAL;
@@ -1668,8 +1701,16 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
-        u32 lo = readl(src);
-        u32 hi = readl(src + 4);
+        u32 lo, hi;
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+        if (bar1_readq) {
+            *value = readq(src);
+            return 0;
+        }
+#endif
+        lo = readl(src);
+        hi = readl(src + 4);
         *value = (u64)lo | ((u64)hi << 32);
     }
     return 0;
@@ -1684,17 +1725,19 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
     writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
 #endif
 }
-int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
+int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value, bool last)
 {
-    if (!p || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
-    {
+    int rc = 0;
+    if (!p || (rel_off & 7)) rc = -EINVAL;
+    else if (nv_rs_pci_is_removed(p) || !p->bar1_wc) rc = -ENODEV;
+    else if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) rc = -ERANGE;
+    else {
         char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
         nv_rs_pci_write_pte64(value, dst);
-        nv_rs_pci_context_wc_flush();
     }
-    return 0;
+    if (rc ? pte_write_runs : last)
+        nv_rs_pci_context_wc_flush();
+    return rc;
 }
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {
