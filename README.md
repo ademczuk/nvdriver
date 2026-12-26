@@ -17,7 +17,7 @@ Not covered: suspend, switching a monitor off and on, hotplug, VRR, HDR, 10-bit,
 
 Building: take all modules from this tree and replace them together. The display modules check each other's interface version (9 here, 2 in v0.4.0) and refuse a mix. After that evening I took out a notes file, reworded nine lines of comments and test text, and set one small detail back to how v0.4.0 has it. This tree goes through a test compile, but I haven't built modules from it.
 
-Parts come from public pull requests by ChrisMythos, Gig Economy, Joshua Dorst, Jed, Deneby67, Florian Hänel, JR L., Nishchay Sinha, Arne Helsen, siujacky and Carter Richardson. The commit message has the numbers, and the ones I followed with my own code.
+Parts come from public pull requests by ChrisMythos, Gig Economy, Joshua Dorst, Jed, Deneby67, Florian Hänel, JR L., Nishchay Sinha, Arne Helsen, siujacky, Carter Richardson and Anis Abdellatif. The commit message has the numbers, and the ones I followed with my own code. Two of those are in the wrong list there, because I took text from them: one condition from [#2030](https://github.com/nvdriver/nvdriver/pull/2030) (ChrisMythos), and the Core idle query from [#2481](https://github.com/nvdriver/nvdriver/pull/2481) (Jed and Anis Abdellatif), which follows [#1008](https://github.com/nvdriver/nvdriver/pull/1008).
 
 ---
 
