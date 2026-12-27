@@ -4,14 +4,14 @@ This is v0.4.0 (84225abe) plus 179 local changes in one commit, the driver I ran
 
 - PC: RTX 5090 (GB202, `10de:2b85`), KDE Plasma on Wayland, one DisplayPort and one HDMI monitor, kernel 7.3.5, GSP-RM and userspace 580.178.04.
 - On by default: `route_takeover`, `route_tiles`, `route_interlocks`, `route_completion` and `route_release_elv` (taking the display over from the firmware), and `refuse_sleep` (a running desktop can't be put to sleep, because a program or a picture still uses the card).
-- Also by default, external DisplayPort modes from about 716 MHz pixel clock up are left out of the list (four lanes, 8 bit). On my 3440x1440 monitor that hides 144, 165 and 180 Hz. `nvidia_rs_modeset.fast_link=1` lists them again, which I haven't tried.
+- Also by default, external DisplayPort modes from about 716 MHz pixel clock up are left out of the list (four lanes, 8 bit). On my 3440x1440 monitor that hides 144, 165 and 180 Hz. `nvidia_rs_modeset.fast_link=1` lists them again, which I haven't tried. This default looks too strict: on 27 December the 81-patch build, which doesn't hide them, ran a game at 180 Hz, and 10,770 of 10,781 desktop flips in one minute made the next refresh.
 - The branch sets no refresh rate. KDE takes the highest listed one if it has nothing stored for a monitor (read in KWin 6.8.3, not tried). That evening my PC had 60 Hz stored, and I picked 120 Hz by hand.
 - Off by default: the other 25 new parameters. I ran with three of them on: `nvidia_rs.wake_check_ms=16`, `nvidia_rs.pte_write_runs=1` and `nvidia_rs_drm.semsurf_keep=1`. The plain defaults have never run on a card.
 - Many changes have no parameter, so turning everything off doesn't give you v0.4.0.
 
 Tested: one start of about 25 minutes. In one minute of a game at 60 Hz, 3,588 of 3,592 page flips on the big monitor came at the next refresh, and the longest gap was 66.7 ms. At 120 Hz I made four tries of 30 seconds and counted nothing. The kernel log, saved about a minute before shutdown, has no Xid, BUG, Oops or call trace.
 
-Open problems: `SET_MONITOR_POWER` is still refused with 0x1f, as in my report. On an earlier build the monitor went black for about 6 seconds at every change of the rate. I haven't timed that on this one. The first start of the game froze on its logo and the second one ran. The crash dump points at Steam's overlay, but I haven't proven that.
+Open problems: `SET_MONITOR_POWER` is still refused with 0x1f, as in my report. On an earlier build the monitor went black for about 6 seconds at every change of the rate. I haven't timed that on this one. The first start of the game froze on its logo and the second one ran. The crash dump points at Steam's overlay. On 27 December the game froze the same way on the 81-patch build, at the same place in the overlay. With the overlay off, the next start ran. The cause isn't proven.
 
 Not covered: suspend, switching a monitor off and on, hotplug, VRR, HDR, 10-bit, the hardware cursor, `nvidia-smi`, CUDA, `rmmod`, other cards and current `master`.
 
