@@ -2,6 +2,8 @@
 
 This is v0.4.0 (84225abe) plus 179 local changes in one commit, the driver I ran on 26 December 2026. It's here to read, not to merge. My report in [issue 3009](https://github.com/nvdriver/nvdriver/issues/3009) was about an earlier state with 81 of them. If you want a driver to use, take current `master`. Some of these changes are there already, often done differently.
 
+> Don't load this build on a card before the RTX 50. Its picture checksum writes past its own memory there, as in v0.4.0. The project repaired that on 24 December ([#2558](https://github.com/nvdriver/nvdriver/pull/2558)).
+
 - PC: RTX 5090 (GB202, `10de:2b85`), KDE Plasma on Wayland, one DisplayPort and one HDMI monitor, kernel 7.3.5, GSP-RM and userspace 580.178.04.
 - On by default: `route_takeover`, `route_tiles`, `route_interlocks`, `route_completion` and `route_release_elv` (taking the display over from the firmware), and `refuse_sleep` (a running desktop can't be put to sleep, because a program or a picture still uses the card).
 - Also by default, external DisplayPort modes from about 716 MHz pixel clock up are left out of the list (four lanes, 8 bit). On my 3440x1440 monitor that hides 144, 165 and 180 Hz. `nvidia_rs_modeset.fast_link=1` lists them again, which I haven't tried. This default looks too strict: on 27 December the 81-patch build, which doesn't hide them, ran a game at 180 Hz, and 10,770 of 10,781 desktop flips in one minute made the next refresh.
@@ -15,7 +17,7 @@ Open problems: `SET_MONITOR_POWER` is still refused with 0x1f, as in my report. 
 
 Not covered: suspend, switching a monitor off and on, hotplug, VRR, HDR, 10-bit, the hardware cursor, `nvidia-smi`, CUDA, `rmmod`, other cards and current `master`.
 
-Building: take all modules from this tree and replace them together. The display modules check each other's interface version (9 here, 2 in v0.4.0) and refuse a mix. After that evening I took out a notes file, reworded nine lines of comments and test text, and set one small detail back to how v0.4.0 has it. This tree goes through a test compile, but I haven't built modules from it.
+Building: take all modules from this tree and replace them together. The display modules check each other's interface version (9 here, 2 in v0.4.0) and refuse a mix. After that evening I took out a notes file, reworded nine lines of comments and test text, and set one small detail back to how v0.4.0 has it. On 27 December a fresh clone of this branch built all four modules for kernel 7.3.5-2-cachyos on that PC. I haven't loaded those modules.
 
 Parts come from public pull requests by ChrisMythos, Gig Economy, Joshua Dorst, Jed, Deneby67, Florian Hänel, JR L., Nishchay Sinha, Arne Helsen, siujacky, Carter Richardson and Anis Abdellatif. The commit message has the numbers, and the ones I followed with my own code. Two of those are in the wrong list there, because I took text from them: one condition from [#2030](https://github.com/nvdriver/nvdriver/pull/2030) (ChrisMythos), and the Core idle query from [#2481](https://github.com/nvdriver/nvdriver/pull/2481) (Jed and Anis Abdellatif), which follows [#1008](https://github.com/nvdriver/nvdriver/pull/1008).
 
